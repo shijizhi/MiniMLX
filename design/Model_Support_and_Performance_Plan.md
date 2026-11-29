@@ -336,7 +336,7 @@ MTP 也分两级：
 - [x] `mlx-community/Qwen2.5-7B-Instruct-4bit`：两次固定 prompt token 一致；Qwen2 adapter route/load/smoke 通过；1K/4K/16K 五次重复均生成 128/128 token；32,767 prompt + 1 token 的 32K 边界检查通过。峰值 MLX 内存 5.483/6.297 GiB；设备、依赖版本和原始重复数据见 [`Model_Support_Matrix.md`](Model_Support_Matrix.md)。
 - [x] `mlx-community/Qwen2.5-Coder-7B-Instruct-4bit`：descriptor、Qwen2 route/load、两次固定 prompt 和代码生成 smoke 通过；项目内固定代码题 pass@1 为 8/8（28/28 断言），MiniMLX 与原生 `mlx-lm` 在这 8 题上的 prompt/generation token 全部一致（两者共用 `mlx-lm`，属于包装层回归，不是独立质量分）；1K/4K/8K/16K 五次矩阵完成，4K/16K EOS 提前结束（中位数 69/67 tokens），32K 边界检查通过。数据和范围限制见 [`Model_Support_Matrix.md`](Model_Support_Matrix.md)。
 - [x] 横向扩展 Llama：`mlx-community/Llama-3.2-3B-Instruct-4bit` 两次重复 greedy 输出 token 一致；通用 `mlx-lm-standard` 基线通过 1K/4K/8K/16K 五次矩阵和 32K 边界检查，suite peak 5.726 GiB。设备、依赖、原始重复数据见 [`Model_Support_Matrix.md`](Model_Support_Matrix.md)。
-- [x] 横向扩展 Gemma：`mlx-community/gemma-4-12B-it-4bit` 两次文本 greedy 输出 token 一致；通用 `mlx-vlm-generation` 基线通过 1K/4K/8K/16K 五次矩阵，所有请求生成 128/128 tokens，suite peak 8.442 GiB。该 checkpoint 含 vision/audio 部件，本轮只验证文本生成；详情见 [`Model_Support_Matrix.md`](Model_Support_Matrix.md)。
+- [x] 横向扩展 Gemma：`mlx-community/gemma-4-12B-it-4bit` 两次文本 greedy 输出 token 一致；**迁移前历史基线**使用通用 `mlx-vlm-generation` 路由，通过 1K/4K/8K/16K 五次矩阵，所有请求生成 128/128 tokens，suite peak 8.442 GiB。该 checkpoint 含 vision/audio 部件，本轮只验证文本生成；详情见 [`Model_Support_Matrix.md`](Model_Support_Matrix.md)。当前实现路由以 MLX-LM/MiniMLX 为准。
 - [ ] 对每个新模型完成 MiniMLX 自有重复基准报告；只有触发 B0 才暂停覆盖工作进入专项优化。
 
 Qwen3.5 MTP 已在统一执行框架迁移后完成同目标 AR token 对齐及强制拒绝/EOS 边界验收。MTP 保持 opt-in，AR 仍为默认路径。MoE 的 smoke/context 验证已收口。MTP 性能配对仅有单次样本，不作稳定结论；后续性能工作按本计划生成 MiniMLX 自有重复报告。

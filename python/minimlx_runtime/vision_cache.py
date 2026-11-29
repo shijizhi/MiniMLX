@@ -1,9 +1,7 @@
 """Bounded cache for prepared multimodal inputs.
 
-This is deliberately separate from KV/prefix cache. Until the loaded VLM
-exposes a stable embedding-injection contract, caching the processor output is
-the safe reusable boundary; vision-feature caching will sit behind the same
-key and lifecycle once that contract is available.
+This is separate from KV/prefix state and projected-feature caching. Processor
+outputs are reused only within one loaded model adapter.
 """
 
 from __future__ import annotations
@@ -35,7 +33,7 @@ class _Entry:
 
 
 class VisionInputCache:
-    """Small model-local LRU for immutable prepared VLM input tensors."""
+    """Small model-local LRU for immutable prepared vision input tensors."""
 
     def __init__(self, max_bytes: int) -> None:
         self.max_bytes = max(0, int(max_bytes))

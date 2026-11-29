@@ -131,14 +131,14 @@ def main() -> None:
     parser.add_argument(
         "--text-only",
         action="store_true",
-        help="force Qwen3.x text requests through mlx-lm instead of the MLLM/VLM lane",
+        help="force Qwen3.x text requests through the MLX-LM text backend",
     )
     parser.add_argument(
         "--mtp-draft-model",
         type=str,
         help=(
-            "paired Qwen3.5 MTP draft checkpoint; enables the isolated "
-            "MLX-VLM MTP backend"
+            "paired Qwen3.5 MTP draft checkpoint; enables MiniMLX's "
+            "MLX-LM-backed MTP path"
         ),
     )
     parser.add_argument(
@@ -165,35 +165,6 @@ def main() -> None:
         default=config.get("benchmark_prefill_step_size", 2048),
     )
     parser.add_argument("--contexts", nargs="+", type=int, default=[1024, 4096, 8192, 16384])
-    parser.add_argument(
-        "--mtp-verify-ab",
-        action="store_true",
-        help=(
-            "Compare stock per-position, force-fused, and OMLX-style vector-SDPA "
-            "MTP attention in one process; checks generated-token equality."
-        ),
-    )
-    parser.add_argument(
-        "--mtp-argmax-ab",
-        action="store_true",
-        help=(
-            "Compare positionwise and batched Qwen3.5 MTP target argmax with "
-            "fused attention fixed; reports speed and token equality."
-        ),
-    )
-    parser.add_argument(
-        "--mtp-forward-ab",
-        action="store_true",
-        help=(
-            "Compare the exact Qwen3.5 speculative verifier with a standard "
-            "batched target forward; checks generated-token equality."
-        ),
-    )
-    parser.add_argument(
-        "--mtp-gdn-ab",
-        action="store_true",
-        help="Compare stock and OMLX-derived fused GDN verify prework; checks token equality.",
-    )
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be at least 1")
@@ -205,9 +176,10 @@ def main() -> None:
         os.environ["MINIMLX_FORCE_TEXT_RUNTIME"] = "1"
     if args.mtp_draft_model:
         os.environ["MINIMLX_MTP_DRAFT_MODEL"] = args.mtp_draft_model
-        # MTP uses the coherent MLX-VLM target/cache/verifier stack. Do not let
-        # the ordinary text-only override select the mlx-lm backend first.
-        os.environ.pop("MINIMLX_FORCE_TEXT_RUNTIME", None)
+        # The migrated Qwen3.5 MTP target/drafter run over MLX-LM. Keep the
+        # text route selected even when the checkpoint advertises vision, so
+        # this benchmark cannot silently fall back to the legacy VLM adapter.
+        os.environ["MINIMLX_FORCE_TEXT_RUNTIME"] = "1"
     if args.dflash_draft_model:
         if args.mtp_draft_model:
             parser.error("choose either --mtp-draft-model or --dflash-draft-model")
@@ -217,30 +189,6 @@ def main() -> None:
         os.environ["MINIMLX_KV_CACHE_BITS"] = str(args.kv_bits)
         os.environ["MINIMLX_QUANTIZED_KV_START"] = str(args.kv_start)
     os.environ.setdefault("MINIMLX_PREFILL_SKIP_LOGITS", "1")
-
-    experiments = sum(
-        bool(value)
-        for value in (args.mtp_verify_ab, args.mtp_argmax_ab, args.mtp_forward_ab, args.mtp_gdn_ab)
-    )
-    if experiments > 1:
-        parser.error("MTP A/B flags are separate experiments")
-    if args.mtp_argmax_ab:
-        if not os.environ.get("MINIMLX_MTP_DRAFT_MODEL"):
-            parser.error("--mtp-argmax-ab requires MINIMLX_MTP_DRAFT_MODEL")
-        os.environ["MINIMLX_MTP_VERIFY_ARGMAX"] = "positionwise"
-        os.environ["MINIMLX_MTP_FORCE_FUSED_VERIFY"] = "1"
-
-    if args.mtp_forward_ab and not os.environ.get("MINIMLX_MTP_DRAFT_MODEL"):
-        parser.error("--mtp-forward-ab requires MINIMLX_MTP_DRAFT_MODEL")
-
-    if args.mtp_gdn_ab and not os.environ.get("MINIMLX_MTP_DRAFT_MODEL"):
-        parser.error("--mtp-gdn-ab requires MINIMLX_MTP_DRAFT_MODEL")
-
-    if args.mtp_verify_ab:
-        if not os.environ.get("MINIMLX_MTP_DRAFT_MODEL"):
-            parser.error("--mtp-verify-ab requires MINIMLX_MTP_DRAFT_MODEL")
-        os.environ["MINIMLX_MTP_VERIFY_AB"] = "1"
-        os.environ["MINIMLX_MTP_FORCE_FUSED_VERIFY"] = "0"
 
     runtime = Runtime()
     runtime.load(args.model_dir)
@@ -332,10 +280,7 @@ def main() -> None:
         )
         + ")"
     )
-    print(
-        "runtime route "
-        f"({'text-only mlx-lm' if not getattr(adapter, '_vlm_enabled', False) else 'mlx-vlm/MLLM'})"
-    )
+    print("runtime route (MLX-LM/MiniMLX)")
     verifier = getattr(adapter, "_mtp_verifier", None)
     if mtp_enabled and verifier:
         print(f"MTP verifier ({verifier})")
@@ -374,56 +319,8 @@ def main() -> None:
             context_tokens=2048,
             prefill_step_size=args.step,
         )
-    if args.mtp_verify_ab:
-        # Compile both source-derived candidates before collecting measurements.
-        os.environ["MINIMLX_MTP_FORCE_FUSED_VERIFY"] = "1"
-        os.environ["MINIMLX_MTP_VERIFY_SDPA"] = "fused"
-        runtime.generate(
-            prompt_text,
-            max_tokens=args.warmup,
-            context_tokens=2048,
-            prefill_step_size=args.step,
-        )
-        os.environ["MINIMLX_MTP_VERIFY_SDPA"] = "vector"
-        runtime.generate(
-            prompt_text,
-            max_tokens=args.warmup,
-            context_tokens=2048,
-            prefill_step_size=args.step,
-        )
-        os.environ["MINIMLX_MTP_VERIFY_SDPA"] = "fused"
-        os.environ["MINIMLX_MTP_FORCE_FUSED_VERIFY"] = "0"
-    if args.mtp_argmax_ab:
-        # Compile each candidate target-head path before measurements; keep
-        # positionwise as the correctness reference for the A/B comparison.
-        for mode in ("batched", "singleton_batch"):
-            os.environ["MINIMLX_MTP_VERIFY_ARGMAX"] = mode
-            runtime.generate(
-                prompt_text,
-                max_tokens=args.warmup,
-                context_tokens=2048,
-                prefill_step_size=args.step,
-            )
-        os.environ["MINIMLX_MTP_VERIFY_ARGMAX"] = "positionwise"
 
-    if args.mtp_forward_ab:
-        # Warm the candidate with the ordinary model forward before timing.
-        os.environ["MINIMLX_MTP_VERIFY_FORWARD"] = "standard"
-        runtime.generate(
-            prompt_text,
-            max_tokens=args.warmup,
-            context_tokens=2048,
-            prefill_step_size=args.step,
-        )
-        os.environ["MINIMLX_MTP_VERIFY_FORWARD"] = "exact"
 
-    if args.mtp_gdn_ab:
-        # Compile the optional fused GDN arm before timing, with the same
-        # fused-attention and verifier settings used in both measured variants.
-        os.environ["MINIMLX_MTP_GDN_PREWORK"] = "1"
-        runtime.generate(prompt_text, max_tokens=args.warmup, context_tokens=2048,
-                         prefill_step_size=args.step)
-        os.environ["MINIMLX_MTP_GDN_PREWORK"] = "0"
 
     try:
         import mlx.core as mx
@@ -443,331 +340,30 @@ def main() -> None:
             # Match oMLX's per-request memory reporting.  Keep model weights
             # resident as the baseline, but measure each context independently.
             mx.reset_peak_memory()
-        if args.mtp_gdn_ab:
-            from minimlx_runtime.kernels.mtp_gdn_prework import (
-                mtp_gdn_prework_routes, reset_mtp_gdn_prework_routes,
-            )
-            variants = {}
-            for mode in ("stock", "fused"):
-                os.environ["MINIMLX_MTP_GDN_PREWORK"] = "1" if mode == "fused" else "0"
-                reset_mtp_gdn_prework_routes()
-                result, e2e_ms = timed_generate(
-                    prompt, max_tokens=args.max_tokens, context_tokens=context,
-                    prefill_step_size=args.step,
-                )
-                trace = getattr(adapter, "_mtp_last_round_trace", ())
-                rounds = len(trace)
-                drafted = sum(int(row.get("drafted", 0)) for row in trace)
-                accepted = sum(int(row.get("accepted", 0)) for row in trace)
-                variants[mode] = (result, e2e_ms, rounds, drafted, accepted)
-                decode_ms = result.decode_ms
-                tpot_ms = decode_ms / (args.max_tokens - 1) if args.max_tokens > 1 else 0.0
-                print(
-                    f"context={context} gdn={mode} TTFT={(result.ttft_ms if result.ttft_ms is not None else result.prefill_ms):.1f} ms "
-                    f"TPOT={tpot_ms:.2f} ms TG_TPS={args.max_tokens * 1000.0 / decode_ms:.2f} "
-                    f"E2E={e2e_ms:.1f} ms mtp_rounds={rounds} drafted={drafted} "
-                    f"accepted={accepted} gdn_routes={mtp_gdn_prework_routes()}"
-                )
-            os.environ["MINIMLX_MTP_GDN_PREWORK"] = "0"
-            left = variants["stock"][0].generated_tokens
-            right = variants["fused"][0].generated_tokens
-            mismatch = next((i for i, (a, b) in enumerate(zip(left, right)) if a != b),
-                            None if len(left) == len(right) else min(len(left), len(right)))
-            print(f"  fused_matches_stock={mismatch is None} first_mismatch={mismatch} context={context}")
-            continue
 
-        if args.mtp_forward_ab:
-            variants = {}
-            for mode in ("exact", "standard"):
-                os.environ["MINIMLX_MTP_VERIFY_FORWARD"] = mode
-                result, e2e_ms = timed_generate(
-                    prompt,
-                    max_tokens=args.max_tokens,
-                    context_tokens=context,
-                    prefill_step_size=args.step,
-                )
-                trace = getattr(adapter, "_mtp_last_round_trace", ())
-                rounds = len(trace)
-                drafted = sum(int(row.get("drafted", 0)) for row in trace)
-                accepted = sum(int(row.get("accepted", 0)) for row in trace)
-                variants[mode] = (result, e2e_ms, rounds, drafted, accepted)
-                decode_ms = result.decode_ms
-                tpot_ms = decode_ms / (args.max_tokens - 1) if args.max_tokens > 1 else 0.0
-                print(
-                    f"context={context} verifier={mode} "
-                    f"TTFT={(result.ttft_ms if result.ttft_ms is not None else result.prefill_ms):.1f} ms "
-                    f"TPOT={tpot_ms:.2f} ms "
-                    f"TG_TPS={args.max_tokens * 1000.0 / decode_ms:.2f} "
-                    f"E2E={e2e_ms:.1f} ms "
-                    f"mtp_rounds={rounds} drafted={drafted} accepted={accepted}"
-                )
-            os.environ["MINIMLX_MTP_VERIFY_FORWARD"] = "exact"
-            exact_tokens = variants["exact"][0].generated_tokens
-            standard_tokens = variants["standard"][0].generated_tokens
-            mismatch = next(
-                (
-                    i
-                    for i, (left, right) in enumerate(zip(exact_tokens, standard_tokens))
-                    if left != right
-                ),
-                None
-                if len(exact_tokens) == len(standard_tokens)
-                else min(len(exact_tokens), len(standard_tokens)),
-            )
-            print(
-                f"  standard_matches_exact={mismatch is None} "
-                f"first_mismatch={mismatch} context={context}"
-            )
-            continue
 
-        if args.mtp_argmax_ab:
-            from minimlx_runtime.kernels.mtp_verify import (
-                mtp_verify_fused_attention_stats,
-                reset_mtp_verify_fused_attention_stats,
-            )
 
-            def run_argmax_variant(mode: str):
-                os.environ["MINIMLX_MTP_VERIFY_ARGMAX"] = mode
-                reset_mtp_verify_fused_attention_stats()
-                result, e2e_ms = timed_generate(
-                    prompt,
-                    max_tokens=args.max_tokens,
-                    context_tokens=context,
-                    prefill_step_size=args.step,
-                )
-                trace = getattr(adapter, "_mtp_last_round_trace", ())
-                rounds = len(trace)
-                drafted = sum(int(row.get("drafted", 0)) for row in trace)
-                accepted = sum(int(row.get("accepted", 0)) for row in trace)
-                routes, fallbacks = mtp_verify_fused_attention_stats()
-                return result, e2e_ms, rounds, drafted, accepted, routes, fallbacks
-
-            modes = (
-                ("positionwise", "batched", "singleton_batch")
-                if context_index % 2 == 0
-                else ("singleton_batch", "batched", "positionwise")
-            )
-            measured = {mode: run_argmax_variant(mode) for mode in modes}
-            for mode in ("positionwise", "batched", "singleton_batch"):
-                result, e2e_ms, rounds, drafted, accepted, routes, fallbacks = measured[mode]
-                decode_ms = result.decode_ms
-                tpot_ms = decode_ms / (args.max_tokens - 1) if args.max_tokens > 1 else 0.0
-                print(
-                    f"context={context} argmax={mode} "
-                    f"TTFT={(result.ttft_ms if result.ttft_ms is not None else result.prefill_ms):.1f} ms "
-                    f"TPOT={tpot_ms:.2f} ms "
-                    f"TG_TPS={args.max_tokens * 1000.0 / decode_ms:.2f} "
-                    f"E2E={e2e_ms:.1f} ms "
-                    f"mtp_rounds={rounds} drafted={drafted} accepted={accepted} "
-                    f"fused_routes={routes} fused_fallbacks={fallbacks}"
-                )
-            reference = measured["positionwise"][0].generated_tokens
-            for mode in ("batched", "singleton_batch"):
-                candidate = measured[mode][0].generated_tokens
-                mismatch = next(
-                    (
-                        i
-                        for i, (left, right) in enumerate(zip(reference, candidate))
-                        if left != right
-                    ),
-                    None
-                    if len(reference) == len(candidate)
-                    else min(len(reference), len(candidate)),
-                )
-                print(
-                    f"  {mode}_matches_positionwise={mismatch is None} "
-                    f"first_mismatch={mismatch} context={context}"
-                )
-            # Compare both speculative variants to a same-target greedy AR
-            # control over the exact same prompt token IDs.
-            import mlx.core as mx
-
-            lm = adapter.model.language_model
-            lm._rope_deltas = None
-            lm._position_ids = None
-            cache = lm.make_cache()
-            prompt_tokens = measured["positionwise"][0].prompt_tokens
-            hidden = None
-            for offset in range(0, len(prompt_tokens), args.step):
-                current = mx.array(
-                    [prompt_tokens[offset : offset + args.step]], dtype=mx.uint32
-                )
-                output = lm(
-                    current,
-                    cache=cache,
-                    return_hidden=True,
-                    skip_logits=True,
-                )
-                hidden = output.hidden_states[-1]
-                mx.eval([entry.state for entry in cache if entry is not None])
-            if hidden is None:
-                raise RuntimeError("cannot compare MTP with AR for an empty prompt")
-            raw_eos_ids = getattr(adapter.tokenizer, "eos_token_ids", ())
-            if raw_eos_ids is None:
-                raw_eos_ids = ()
-            elif isinstance(raw_eos_ids, int):
-                raw_eos_ids = (raw_eos_ids,)
-            eos_ids = {int(token) for token in raw_eos_ids}
-            target_ar_tokens = []
-            token_array = lm.speculative_argmax_from_hidden(hidden[:, -1:, :])
-            if token_array is None:
-                token_array = mx.argmax(
-                    lm.speculative_logits_from_hidden(hidden[:, -1:, :]), axis=-1
-                )
-            mx.eval(token_array)
-            target_ar_tokens.append(int(token_array.reshape(-1).item()))
-            for _ in range(max(0, args.max_tokens - 1)):
-                if target_ar_tokens[-1] in eos_ids:
-                    break
-                current = mx.array([[target_ar_tokens[-1]]], dtype=mx.uint32)
-                output = lm(current, cache=cache)
-                token_array = mx.argmax(output.logits[:, -1, :], axis=-1)
-                mx.eval(token_array)
-                target_ar_tokens.append(int(token_array.reshape(-1).item()))
-            for mode in ("positionwise", "batched", "singleton_batch"):
-                generated = measured[mode][0].generated_tokens
-                mismatch = next(
-                    (
-                        i
-                        for i, (actual, expected) in enumerate(
-                            zip(generated, target_ar_tokens)
-                        )
-                        if actual != expected
-                    ),
-                    None
-                    if len(generated) == len(target_ar_tokens)
-                    else min(len(generated), len(target_ar_tokens)),
-                )
-                print(
-                    f"  {mode}_matches_target_ar={mismatch is None} "
-                    f"first_mismatch={mismatch} "
-                    f"mtp_tokens={len(generated)} target_ar_tokens={len(target_ar_tokens)} "
-                    f"context={context}"
-                )
-                if mismatch is not None:
-                    start = max(0, mismatch - 4)
-                    end = mismatch + 5
-                    print(
-                        f"    mismatch_window[{start}:{end}] "
-                        f"mtp={generated[start:end]} "
-                        f"target_ar={target_ar_tokens[start:end]}"
-                    )
-            continue
-
-        if args.mtp_verify_ab:
-            from minimlx_runtime.kernels.mtp_verify import (
-                mtp_verify_fused_attention_stats,
-                reset_mtp_verify_fused_attention_stats,
-            )
-
-            def run_variant(mode: str):
-                os.environ["MINIMLX_MTP_FORCE_FUSED_VERIFY"] = (
-                    "0" if mode == "stock" else "1"
-                )
-                os.environ["MINIMLX_MTP_VERIFY_SDPA"] = (
-                    "vector" if mode == "omlx_vector" else "fused"
-                )
-                reset_mtp_verify_fused_attention_stats()
-                result, e2e_ms = timed_generate(
-                    prompt,
-                    max_tokens=args.max_tokens,
-                    context_tokens=context,
-                    prefill_step_size=args.step,
-                )
-                trace = getattr(adapter, "_mtp_last_round_trace", ())
-                rounds = len(trace)
-                drafted = sum(int(row.get("drafted", 0)) for row in trace)
-                accepted = sum(int(row.get("accepted", 0)) for row in trace)
-                route_calls, fallbacks = mtp_verify_fused_attention_stats()
-                return result, e2e_ms, rounds, drafted, accepted, route_calls, fallbacks
-
-            # Rotate run order across contexts to reduce systematic
-            # warm-up/thermal ordering bias.
-            modes = ("stock", "fused", "omlx_vector")
-            shift = context_index % len(modes)
-            ordered_modes = modes[shift:] + modes[:shift]
-            measured = {mode: run_variant(mode) for mode in ordered_modes}
-            stock = measured["stock"]
-            for label in modes:
-                result, e2e_ms, rounds, drafted, accepted, route_calls, fallbacks = measured[label]
-                if len(result.prompt_tokens) != context or len(result.generated_tokens) != args.max_tokens:
-                    raise RuntimeError(
-                        f"shape mismatch at context={context}: "
-                        f"prompt={len(result.prompt_tokens)} generated={len(result.generated_tokens)}"
-                )
-                decode_ms = result.decode_ms
-                tpot_ms = decode_ms / (args.max_tokens - 1) if args.max_tokens > 1 else 0.0
-                print(
-                    f"context={context} variant={label} "
-                    f"TTFT={(result.ttft_ms if result.ttft_ms is not None else result.prefill_ms):.1f} ms "
-                    f"TPOT={tpot_ms:.2f} ms "
-                    f"TG_TPS={args.max_tokens * 1000.0 / decode_ms:.2f} "
-                    f"E2E={e2e_ms:.1f} ms "
-                    f"mtp_rounds={rounds} drafted={drafted} accepted={accepted} "
-                    f"acceptance={100.0 * accepted / drafted if drafted else 0.0:.1f}% "
-                    f"verify_routes={route_calls} verify_fallbacks={fallbacks}"
-                )
-            for mode in ("fused", "omlx_vector"):
-                candidate = measured[mode]
-                if candidate[5] == 0 or candidate[6] > 0:
-                    raise RuntimeError(
-                        f"{mode} verifier route was not cleanly exercised at context={context}: "
-                        f"routes={candidate[5]} fallbacks={candidate[6]}"
-                    )
-                if stock[0].generated_tokens != candidate[0].generated_tokens:
-                    mismatch = next(
-                        (
-                            i
-                            for i, (left, right) in enumerate(
-                                zip(stock[0].generated_tokens, candidate[0].generated_tokens)
-                            )
-                            if left != right
-                        ),
-                        min(len(stock[0].generated_tokens), len(candidate[0].generated_tokens)),
-                    )
-                    raise RuntimeError(
-                        f"{mode} MTP verifier changed generated tokens at context={context}, "
-                        f"index={mismatch}; candidate rejected."
-                    )
-            print(f"  mtp_verify_token_match=True context={context}")
-            continue
-
-        if mtp_enabled:
-            from minimlx_runtime.kernels.mtp_verify import (
-                mtp_verify_fused_attention_stats,
-                reset_mtp_verify_fused_attention_stats,
-            )
-
-        gdn_routes = None
-        if mtp_enabled:
-            from minimlx_runtime.kernels.mtp_gdn_prework import (
-                mtp_gdn_prework_routes,
-                reset_mtp_gdn_prework_routes,
-            )
-            from minimlx_runtime.kernels.gdn import (
-                mtp_vlm_gdn_prefill_stats,
-                reset_mtp_vlm_gdn_prefill_stats,
-            )
 
         measurements = []
         for repeat in range(args.repeats):
-            mtp_stats_before = None
-            if mtp_enabled and getattr(adapter, "_mtp_draft_model", None) is not None:
-                from mlx_vlm.speculative.common import speculative_stats_snapshot
-                mtp_stats_before = speculative_stats_snapshot(adapter._mtp_draft_model)
-            if mtp_enabled:
-                reset_mtp_verify_fused_attention_stats()
-                reset_mtp_gdn_prework_routes()
-                reset_mtp_vlm_gdn_prefill_stats()
+            mtp_draft_model = getattr(adapter, "_mtp_draft_model", None)
+            mtp_accept_start = len(getattr(mtp_draft_model, "accept_lens", ()))
+            mtp_draft_start = len(getattr(mtp_draft_model, "draft_lens", ()))
             result, e2e_ms = timed_generate(
                 prompt,
                 max_tokens=args.max_tokens,
                 context_tokens=context,
                 prefill_step_size=args.step,
             )
-            if mtp_stats_before is not None:
-                from mlx_vlm.speculative.common import speculative_stats_since
-                mtp_stats_after = speculative_stats_since(adapter._mtp_draft_model, mtp_stats_before)
+            mtp_round_stats = None
+            if mtp_draft_model is not None:
+                accepted_lens = getattr(mtp_draft_model, "accept_lens", ())
+                drafted_lens = getattr(mtp_draft_model, "draft_lens", ())
+                mtp_round_stats = (
+                    len(accepted_lens) - mtp_accept_start,
+                    sum(int(value) for value in accepted_lens[mtp_accept_start:]),
+                    sum(int(value) for value in drafted_lens[mtp_draft_start:]),
+                )
             generated_tokens = len(result.generated_tokens)
             if len(result.prompt_tokens) != context or not 0 < generated_tokens <= args.max_tokens:
                 raise RuntimeError(
@@ -787,9 +383,6 @@ def main() -> None:
                 "first_token_text": adapter.tokenizer.decode(result.generated_tokens[:1]),
                 "first_token_is_eos": int(result.generated_tokens[0]) in set(eos_ids),
             })
-        if mtp_enabled:
-            gdn_routes = mtp_gdn_prework_routes()
-            gdn_prefill_routes, gdn_prefill_fallbacks = mtp_vlm_gdn_prefill_stats()
         median = {key: statistics.median(sample[key] for sample in measurements) for key in measurements[0]}
         print(
             f"context={context} TTFT={median['ttft']:.1f} ms "
@@ -820,17 +413,12 @@ def main() -> None:
             rounds = len(trace)
             drafted = sum(int(row.get("drafted", 0)) for row in trace)
             accepted = sum(int(row.get("accepted", 0)) for row in trace)
-            if not trace and mtp_stats_before is not None:
-                rounds, accepted, drafted = (value or 0 for value in mtp_stats_after)
+            if not trace and mtp_round_stats is not None:
+                rounds, accepted, drafted = mtp_round_stats
             acceptance_pct = 100.0 * accepted / drafted if drafted else 0.0
-            route_calls, fallbacks = mtp_verify_fused_attention_stats()
             print(
                 f"  mtp rounds={rounds} drafted={drafted} accepted={accepted} "
-                f"acceptance={acceptance_pct:.1f}% "
-                f"attention_routes={route_calls} attention_fallbacks={fallbacks} "
-                f"gdn_routes={gdn_routes} "
-                f"gdn_prefill_routes={gdn_prefill_routes} "
-                f"gdn_prefill_fallbacks={gdn_prefill_fallbacks}"
+                f"acceptance={acceptance_pct:.1f}%"
             )
 
     if expert_store is not None:

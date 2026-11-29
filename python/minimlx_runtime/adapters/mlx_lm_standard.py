@@ -7,10 +7,32 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..model_catalog import STANDARD_MLX_LM_TEXT_FAMILIES
 from ..api.memory import read_system_memory
-from ..offload import Qwen38OffloadSession, qwen38_should_use_ssd_offload
+from ..offload import (
+    Qwen38OffloadSession,
+    build_paged_expert_index,
+    qwen38_should_use_ssd_offload,
+)
 from ..types import Acceleration, ExecutionPlan, ModelDescriptor
+
+
+def load_dflash_draft_model(draft_path: str | Path) -> Any:
+    """Load a locally selected DFlash draft without resolving it from HF."""
+    try:
+        from dflash import model_mlx
+    except (ImportError, ModuleNotFoundError) as exc:
+        raise RuntimeError("DFlash acceleration requires the 'dflash' package") from exc
+    from .qwen35 import _DFLASH_DRAFT_LOAD_LOCK
+
+    with _DFLASH_DRAFT_LOAD_LOCK:
+        original_snapshot_download = model_mlx.snapshot_download
+        model_mlx.snapshot_download = lambda _repo, **_kwargs: str(
+            Path(draft_path).expanduser().resolve()
+        )
+        try:
+            return model_mlx.load_draft(draft_path)
+        finally:
+            model_mlx.snapshot_download = original_snapshot_download
 
 
 def _visible_text(text: str, descriptor: ModelDescriptor | None) -> str:
@@ -25,6 +47,40 @@ def _visible_text(text: str, descriptor: ModelDescriptor | None) -> str:
     return text[:min(ends)] if ends else text
 
 
+def _expert_cache_bytes() -> int:
+    """Resolve the user-facing expert-cache setting for every paged MoE path."""
+    configured = os.environ.get("MINIMLX_EXPERT_CACHE_GB", "").strip()
+    if configured:
+        try:
+            cache_gb = float(configured)
+        except ValueError as exc:
+            raise ValueError("MINIMLX_EXPERT_CACHE_GB must be a number") from exc
+        if not 0 <= cache_gb <= 1024:
+            raise ValueError("MINIMLX_EXPERT_CACHE_GB must be between 0 and 1024")
+        return int(cache_gb * 1024**3)
+    legacy_bytes = os.environ.get("MINIMLX_QWEN38_EXPERT_CACHE_BYTES")
+    if legacy_bytes is not None:
+        return max(0, int(legacy_bytes))
+    return 12 * 1024**3
+
+
+def _sampling_components(
+    temperature, top_p, top_k, min_p,
+    repetition_penalty, presence_penalty, frequency_penalty,
+):
+    from mlx_lm.sample_utils import make_logits_processors, make_sampler
+
+    sampler = make_sampler(
+        temp=temperature, top_p=top_p, top_k=top_k, min_p=min_p
+    )
+    processors = make_logits_processors(
+        repetition_penalty=repetition_penalty if repetition_penalty != 1.0 else None,
+        presence_penalty=presence_penalty if presence_penalty != 0.0 else None,
+        frequency_penalty=frequency_penalty if frequency_penalty != 0.0 else None,
+    )
+    return sampler, processors
+
+
 class StandardTextAdapter:
     """Shared baseline for text families implemented by upstream mlx-lm."""
 
@@ -35,7 +91,10 @@ class StandardTextAdapter:
         self.tokenizer: Any | None = None
         self.descriptor: ModelDescriptor | None = None
         self._dflash_draft_model: Any | None = None
+        self._qwen4_mtp_draft_model: Any | None = None
         self.offload_session: Qwen38OffloadSession | None = None
+        self._ple_store: Any | None = None
+        self._deepseek41_offload_active = False
 
     @property
     def _dflash_enabled(self) -> bool:
@@ -45,7 +104,20 @@ class StandardTextAdapter:
     def can_load(descriptor: ModelDescriptor) -> bool:
         model_type = descriptor.model_type.lower()
         architecture = descriptor.architecture.lower()
-        if model_type not in STANDARD_MLX_LM_TEXT_FAMILIES:
+        deepseek41_family = model_type in {"deepseek_v41", "deepseek_v41_text"}
+        if deepseek41_family and not descriptor.metadata.get(
+            "deepseek41_text_compatible"
+        ):
+            return False
+        if deepseek41_family and any(
+            descriptor.metadata.get(key)
+            for key in (
+                "has_vision",
+                "has_video",
+                "has_engram",
+                "has_engram_config",
+            )
+        ):
             return False
         causal_lm = architecture.endswith("forcausallm")
         inkling_conditional = (
@@ -56,7 +128,11 @@ class StandardTextAdapter:
             model_type in {"qwen3_5", "qwen3_5_moe"}
             and architecture.endswith("forconditionalgeneration")
         )
-        if not causal_lm and not qwen35_text and not inkling_conditional:
+        qwen4_text = (
+            model_type == "qwen4_exp"
+            and architecture.endswith("forconditionalgeneration")
+        )
+        if not causal_lm and not qwen35_text and not inkling_conditional and not qwen4_text:
             return False
 
         # mlx-lm applies a small set of documented model_type aliases before
@@ -66,6 +142,7 @@ class StandardTextAdapter:
             "mistral": "llama",
             "iquestcoder": "llama",
             "inkling2_loop": "inkling2",
+            "deepseek_v41_text": "deepseek_v41",
         }
         module_name = aliases.get(model_type, model_type)
         try:
@@ -81,8 +158,19 @@ class StandardTextAdapter:
             return False
 
     def load(
-        self, descriptor: ModelDescriptor, plan: ExecutionPlan | None = None
+        self,
+        descriptor: ModelDescriptor,
+        plan: ExecutionPlan | None = None,
+        *,
+        lazy: bool = False,
+        model_config: dict[str, Any] | None = None,
     ) -> "StandardTextAdapter":
+        selected_accelerations = {
+            value if isinstance(value, Acceleration) else Acceleration(value)
+            for value in (getattr(plan, "accelerations", None) or ())
+        }
+        if {Acceleration.MTP, Acceleration.DFLASH}.issubset(selected_accelerations):
+            raise ValueError("MTP and DFlash are separate modes; select one acceleration")
         try:
             from mlx_lm import load
         except ModuleNotFoundError as exc:
@@ -110,65 +198,169 @@ class StandardTextAdapter:
             else None
         )
         is_qwen38 = bool(descriptor.metadata.get("is_qwen38_flash_next"))
+        is_deepseek41_target = bool(
+            (
+                descriptor.metadata.get("deepseek41_text_compatible")
+                or descriptor.metadata.get("deepseek41_vision_compatible")
+            )
+            and descriptor.model_type.lower() in {"deepseek_v41", "deepseek_v41_text"}
+        )
+        descriptor_root = Path(descriptor.model_dir).expanduser().resolve()
+        is_qwen4_paged = (
+            descriptor.model_type.lower() == "qwen4_exp"
+            and descriptor_root.name == ".minimlx-ssd"
+        )
+        source_model_root = (
+            descriptor_root.parent
+            if descriptor_root.name == ".minimlx-ssd"
+            else descriptor_root
+        )
+        normal_model_dir = (
+            str(source_model_root)
+            if descriptor_root.name == ".minimlx-ssd" and is_qwen38
+            else descriptor.model_dir
+        )
         offload_mode = os.environ.get("MINIMLX_QWEN38_OFFLOAD", "auto").lower()
         if offload_mode not in {"auto", "0", "1", "true", "false"}:
             raise ValueError("MINIMLX_QWEN38_OFFLOAD must be auto, 0, or 1")
         snapshot = read_system_memory() if is_qwen38 else None
+        model_weight_bytes = int(descriptor.metadata.get("total_weight_bytes") or 0)
+        if is_qwen38 and descriptor_root.name == ".minimlx-ssd":
+            # The managed pager contains only resident weights, so its visible
+            # disk size understates the full checkpoint used for admission.
+            model_weight_bytes = sum(
+                path.stat().st_size for path in source_model_root.glob("*.safetensors")
+            )
         auto_offload = is_qwen38 and qwen38_should_use_ssd_offload(
-            int(descriptor.metadata.get("total_weight_bytes") or 0),
+            model_weight_bytes,
             total_memory_bytes=snapshot.total_bytes if snapshot else None,
             available_memory_bytes=snapshot.available_bytes if snapshot else None,
         )
-        offload_enabled = is_qwen38 and (
-            offload_mode in {"1", "true"}
-            or (offload_mode == "auto" and auto_offload)
+        offload_enabled = is_qwen4_paged or (
+            is_qwen38
+            and (
+                offload_mode in {"1", "true"}
+                or (offload_mode == "auto" and auto_offload)
+            )
+        )
+        deepseek_offload_decision = (
+            self._plan_deepseek41_offload(descriptor, plan, source_model_root)
+            if is_deepseek41_target
+            else None
+        )
+        deepseek_offload_enabled = bool(
+            deepseek_offload_decision and deepseek_offload_decision.use_offload
         )
         load_options: dict[str, Any] = {"tokenizer_config": tokenizer_config}
+        if model_config:
+            # Keep checkpoint identity and registry routing intact while
+            # allowing a MiniMLX adapter to map a documented HF architecture
+            # alias onto an equivalent upstream MLX-LM implementation.
+            load_options["model_config"] = dict(model_config)
+        if lazy or deepseek_offload_enabled:
+            load_options["lazy"] = True
         if offload_enabled:
             try:
-                cache_bytes = max(
-                    0,
-                    int(
-                        os.environ.get(
-                            "MINIMLX_QWEN38_EXPERT_CACHE_BYTES",
-                            str(512 * 1024 * 1024),
-                        )
-                    ),
+                model_root = Path(descriptor.model_dir).expanduser().resolve()
+                paged_root = (
+                    model_root
+                    if model_root.name == ".minimlx-ssd"
+                    else model_root / ".minimlx-ssd"
                 )
+                if not (paged_root / "offload_index.json").is_file():
+                    raise RuntimeError(
+                        "This model needs its prepared .minimlx-ssd checkpoint "
+                        "when available memory is insufficient."
+                    )
+                load_root = paged_root
+                if (paged_root / "config.json").is_file():
+                    from ..ple_offload import prepare_paged_ple_view, supports_paged_ple
+
+                    if supports_paged_ple(paged_root):
+                        load_root = prepare_paged_ple_view(paged_root)
+                cache_bytes = _expert_cache_bytes()
                 self.offload_session = Qwen38OffloadSession.open(
-                    descriptor.model_dir,
+                    paged_root,
+                    index_path=build_paged_expert_index(paged_root),
                     cache_bytes=cache_bytes,
                     prefetch_batch_size=max(
                         1,
                         int(os.environ.get("MINIMLX_QWEN38_PREFETCH_BATCH", "4")),
                     ),
+                    read_workers=max(
+                        1,
+                        min(16, int(os.environ.get("MINIMLX_QWEN38_READ_WORKERS", "4"))),
+                    ),
                 )
             except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
                 raise RuntimeError(
-                    "Qwen3.8-Flash-Next offload index could not be prepared: "
+                    "Paged MoE offload index could not be prepared: "
                     f"{exc}"
                 ) from exc
             # mlx-lm's lazy loader keeps checkpoint arrays unevaluated until
             # execution. The custom loader removes routed expert tensors from
             # the initial weight set and replaces SwitchGLU with the lazy
             # expert implementation.
-            if os.environ.get("MINIMLX_QWEN38_CUSTOM_EXECUTOR", "1") == "1":
-                from ..qwen38_executor import load_qwen38_offload_model
+            try:
+                if os.environ.get("MINIMLX_QWEN38_CUSTOM_EXECUTOR", "1") == "1":
+                    from ..qwen38_executor import load_qwen38_offload_model
 
-                self.model, self.tokenizer = load_qwen38_offload_model(
-                    descriptor.model_dir,
-                    self.offload_session,
-                    tokenizer_config=tokenizer_config,
+                    self.model, self.tokenizer = load_qwen38_offload_model(
+                        str(load_root),
+                        self.offload_session,
+                        tokenizer_config=tokenizer_config,
+                    )
+                    self._ple_store = getattr(self.model, "_minimlx_ple_store", None)
+                else:
+                    load_options["lazy"] = True
+                    self.model, self.tokenizer = load(
+                        descriptor.model_dir, **load_options
+                    )
+            except BaseException:
+                self.offload_session.close()
+                self.offload_session = None
+                raise
+        else:
+            if is_deepseek41_target:
+                from ..deepseek41_mlx_lm import load_deepseek41_mlx_lm
+
+                self.model, self.tokenizer = load_deepseek41_mlx_lm(
+                    normal_model_dir,
+                    lazy=lazy or deepseek_offload_enabled,
                 )
             else:
-                load_options["lazy"] = True
                 self.model, self.tokenizer = load(
-                    descriptor.model_dir, **load_options
+                    normal_model_dir, **load_options
                 )
-        else:
-            self.model, self.tokenizer = load(
-                descriptor.model_dir, **load_options
-            )
+        if deepseek_offload_enabled:
+            try:
+                from ..deepseek41_paging import build_deepseek_expert_store
+                from ..omlx_kernels.moe_expert_offload import (
+                    apply_moe_expert_offload,
+                    materialize_offload_state,
+                )
+
+                # The source checkpoint stores one raw tensor per expert;
+                # MLX-LM's target expects stacked, sanitized SwitchGLU keys.
+                # Prepare the MiniMLX sidecar only on the low-memory path and
+                # page from that exact MLX-LM layout.
+                expert_store = build_deepseek_expert_store(source_model_root)
+                wrapped = apply_moe_expert_offload(
+                    self.model,
+                    expert_store,
+                    resident_fraction=deepseek_offload_decision.resident_fraction,
+                )
+                if wrapped <= 0:
+                    raise RuntimeError(
+                        "DeepSeek V4.1 is below the safe full-load memory budget, "
+                        "but this checkpoint has no expert layout supported by "
+                        "MiniMLX SSD paging."
+                    )
+                materialize_offload_state(self.model)
+                self._deepseek41_offload_active = True
+            except BaseException:
+                self.unload()
+                raise
         self.descriptor = descriptor
         draft_path = (
             plan.acceleration_components.get(Acceleration.DFLASH)
@@ -176,28 +368,125 @@ class StandardTextAdapter:
             else None
         )
         if draft_path:
-            try:
-                from dflash import model_mlx
-            except (ImportError, ModuleNotFoundError) as exc:
-                raise RuntimeError("DFlash acceleration requires the 'dflash' package") from exc
-            from .qwen35 import _DFLASH_DRAFT_LOAD_LOCK
+            self._dflash_draft_model = load_dflash_draft_model(draft_path)
+        if descriptor.model_type.lower() == "qwen4_exp":
+            from ..qwen4_mtp import (
+                load_qwen4_mtp_drafter,
+                prepare_embedded_mtp,
+                resolve_qwen4_mtp_draft,
+                install_exact_mtp_verifier,
+            )
 
-            with _DFLASH_DRAFT_LOAD_LOCK:
-                original_snapshot_download = model_mlx.snapshot_download
-                model_mlx.snapshot_download = lambda _repo, **_kwargs: str(
-                    Path(draft_path).expanduser().resolve()
-                )
-                try:
-                    self._dflash_draft_model = model_mlx.load_draft(draft_path)
-                finally:
-                    model_mlx.snapshot_download = original_snapshot_download
+            mtp_selection = resolve_qwen4_mtp_draft(descriptor.model_dir, plan)
+            if mtp_selection is not None:
+                mtp_path, is_embedded = mtp_selection
+                if is_embedded:
+                    mtp_path = prepare_embedded_mtp(mtp_path)
+                draft = load_qwen4_mtp_drafter(mtp_path)
+                draft.validate_target_compatibility(self.model)
+                install_exact_mtp_verifier(self.model)
+                self._qwen4_mtp_draft_model = draft
+            # Preserve the legacy Qwen4 verifier's affine projection route,
+            # including MLX-LM's merged low-rank/injection hyper-connection
+            # rows. The target model and checkpoint remain MLX-LM-owned.
+            from ..qwen4_quantized_projection import (
+                install_qwen4_batch_invariant_projections,
+            )
+
+            self._qwen4_projection_compat_count = (
+                install_qwen4_batch_invariant_projections(self.model)
+            )
         return self
 
+    @staticmethod
+    def _plan_deepseek41_offload(descriptor, plan, model_root: Path):
+        """Choose ordinary loading or MiniMLX expert paging for DeepSeek text."""
+        mode = os.environ.get("MINIMLX_DEEPSEEK41_OFFLOAD", "auto").lower()
+        if mode not in {"auto", "0", "1", "true", "false"}:
+            raise ValueError(
+                "MINIMLX_DEEPSEEK41_OFFLOAD must be auto, 0, or 1"
+            )
+        if mode in {"0", "false"}:
+            return None
+
+        from ..api.memory import memory_reserve_bytes, read_system_memory
+        from ..moe_offload_planner import choose_resident_fraction
+
+        snapshot = read_system_memory()
+        total_bytes = int(descriptor.metadata.get("total_weight_bytes") or 0)
+        if total_bytes <= 0:
+            total_bytes = sum(
+                path.stat().st_size for path in model_root.glob("model*.safetensors")
+            )
+        if total_bytes <= 0:
+            raise RuntimeError("DeepSeek V4.1 checkpoint weight size is unavailable")
+
+        draft_bytes = 0
+        draft_path = (
+            plan.acceleration_components.get(Acceleration.DFLASH)
+            if plan is not None and Acceleration.DFLASH in plan.accelerations
+            else None
+        )
+        if draft_path:
+            draft_root = Path(draft_path).expanduser().resolve()
+            draft_bytes = sum(
+                path.stat().st_size for path in draft_root.glob("*.safetensors")
+            )
+            if draft_bytes <= 0:
+                raise RuntimeError("The selected DeepSeek DFlash checkpoint is incomplete")
+
+        safe_available = None
+        if snapshot.total_bytes is not None and snapshot.available_bytes is not None:
+            safe_available = max(
+                0,
+                snapshot.available_bytes - memory_reserve_bytes(snapshot.total_bytes),
+            )
+        try:
+            cache_gb = float(os.environ.get("MINIMLX_DEEPSEEK41_EXPERT_CACHE_GB", "8"))
+        except ValueError as exc:
+            raise ValueError(
+                "MINIMLX_DEEPSEEK41_EXPERT_CACHE_GB must be a positive number"
+            ) from exc
+        if not 0 < cache_gb <= 1024:
+            raise ValueError(
+                "MINIMLX_DEEPSEEK41_EXPERT_CACHE_GB must be greater than 0 and at most 1024 GB"
+            )
+
+        from ..moe_offload_planner import estimate_offload_admission_bytes
+
+        return choose_resident_fraction(
+            full_weight_bytes=total_bytes,
+            draft_weight_bytes=draft_bytes,
+            safe_available_bytes=safe_available,
+            expert_cache_bytes=int(cache_gb * 1_000_000_000),
+            estimate_model_bytes=lambda fraction: estimate_offload_admission_bytes(
+                model_root,
+                total_bytes,
+                resident_fraction=fraction,
+            ),
+            force_offload=mode in {"1", "true"},
+        )
+
     def unload(self) -> None:
+        model = self.model
         self.tokenizer = None
         self.model = None
+        if model is not None and self._deepseek41_offload_active:
+            try:
+                from ..omlx_kernels.moe_expert_offload import release_moe_offload_stores
+
+                release_moe_offload_stores(model)
+            except Exception:
+                pass
+        self._deepseek41_offload_active = False
+        if self.offload_session is not None:
+            self.offload_session.close()
+        if self._ple_store is not None:
+            self._ple_store.close()
+            self._ple_store = None
         self.descriptor = None
         self._dflash_draft_model = None
+        self._qwen4_mtp_draft_model = None
         self.offload_session = None
 
     def clear_session(self, _session_id: str) -> None:
@@ -244,8 +533,18 @@ class StandardTextAdapter:
     ):
         if self.model is None or self.tokenizer is None:
             raise RuntimeError("model is not loaded")
-        from mlx_lm import stream_generate
+        from ..qwen4_mtp_runtime import validate_sampling_mode
 
+        greedy_mtp = validate_sampling_mode(
+            mtp_enabled=self._qwen4_mtp_draft_model is not None,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            min_p=min_p,
+            repetition_penalty=repetition_penalty,
+            presence_penalty=presence_penalty,
+            frequency_penalty=frequency_penalty,
+        )
         encode = getattr(self.tokenizer, "encode", None)
         prompt_tokens = list(encode(prompt, add_special_tokens=False)) if encode else []
         generation_prompt: str | list[int] = prompt
@@ -259,6 +558,66 @@ class StandardTextAdapter:
                 raise ValueError("max_context_tokens must be positive")
             prompt_tokens = prompt_tokens[-max_context_tokens:]
             generation_prompt = prompt_tokens
+
+        if greedy_mtp and self._qwen4_mtp_draft_model is not None:
+            from ..qwen4_mtp_runtime import generate_greedy
+
+            original_eos_ids = None
+            if os.environ.get("MINIMLX_IGNORE_EOS") == "1":
+                original_eos_ids = getattr(self.tokenizer, "eos_token_ids", None)
+                self.tokenizer.eos_token_ids = set()
+            try:
+                generated, prefill_ms, decode_ms = generate_greedy(
+                    self.model,
+                    self._qwen4_mtp_draft_model,
+                    self.tokenizer,
+                    prompt_tokens,
+                    max_tokens,
+                    prefill_step_size,
+                )
+            finally:
+                if original_eos_ids is not None:
+                    self.tokenizer.eos_token_ids = original_eos_ids
+            return (
+                prompt_tokens,
+                generated,
+                self.tokenizer.decode(generated),
+                prefill_ms,
+                decode_ms,
+            )
+
+        if self._qwen4_mtp_draft_model is not None:
+            from ..qwen4_mtp_runtime import generate_sampled
+
+            sampler, processors = _sampling_components(
+                temperature, top_p, top_k, min_p,
+                repetition_penalty, presence_penalty, frequency_penalty,
+            )
+            original_eos_ids = None
+            if os.environ.get("MINIMLX_IGNORE_EOS") == "1":
+                original_eos_ids = getattr(self.tokenizer, "eos_token_ids", None)
+                self.tokenizer.eos_token_ids = set()
+            try:
+                generated, prefill_ms, decode_ms = generate_sampled(
+                    self.model,
+                    self._qwen4_mtp_draft_model,
+                    self.tokenizer,
+                    prompt_tokens,
+                    max_tokens,
+                    prefill_step_size,
+                    sampler=sampler,
+                    logits_processors=processors,
+                )
+            finally:
+                if original_eos_ids is not None:
+                    self.tokenizer.eos_token_ids = original_eos_ids
+            return (
+                prompt_tokens,
+                generated,
+                self.tokenizer.decode(generated),
+                prefill_ms,
+                decode_ms,
+            )
 
         if self._dflash_draft_model is not None:
             if min_p != 0.0 or repetition_penalty != 1.0 or presence_penalty != 0.0 or frequency_penalty != 0.0:
@@ -327,6 +686,8 @@ class StandardTextAdapter:
         prefill_ms = 0.0
         decode_tps = 0.0
         started = time.perf_counter()
+        from mlx_lm import stream_generate
+
         for response in stream_generate(
             self.model, self.tokenizer, generation_prompt, **kwargs
         ):
@@ -447,6 +808,18 @@ class StandardTextAdapter:
         """Yield decoded text as MLX generates tokens, followed by exact usage."""
         if self.model is None or self.tokenizer is None:
             raise RuntimeError("model is not loaded")
+        from ..qwen4_mtp_runtime import validate_sampling_mode
+
+        greedy_mtp = validate_sampling_mode(
+            mtp_enabled=self._qwen4_mtp_draft_model is not None,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            min_p=min_p,
+            repetition_penalty=repetition_penalty,
+            presence_penalty=presence_penalty,
+            frequency_penalty=frequency_penalty,
+        )
         if self._dflash_draft_model is not None:
             from dflash.model_mlx import stream_generate as generate
 
@@ -463,8 +836,6 @@ class StandardTextAdapter:
             }
             target = self._dflash_draft_model
         else:
-            from mlx_lm import stream_generate as generate
-
             generation_kwargs = {
                 "max_tokens": max_tokens,
                 "prefill_step_size": prefill_step_size,
@@ -479,6 +850,72 @@ class StandardTextAdapter:
                     raise ValueError("context limits must be positive")
                 prompt_tokens = prompt_tokens[-limit:]
                 generation_prompt = prompt_tokens
+        if self._qwen4_mtp_draft_model is not None and target is None:
+            from ..qwen4_mtp_runtime import stream_greedy, stream_sampled
+
+            if greedy_mtp:
+                mtp_stream = stream_greedy(
+                    self.model,
+                    self._qwen4_mtp_draft_model,
+                    self.tokenizer,
+                    prompt_tokens,
+                    max_tokens,
+                    prefill_step_size,
+                )
+            else:
+                sampler, processors = _sampling_components(
+                    temperature, top_p, top_k, min_p,
+                    repetition_penalty, presence_penalty, frequency_penalty,
+                )
+                mtp_stream = stream_sampled(
+                    self.model,
+                    self._qwen4_mtp_draft_model,
+                    self.tokenizer,
+                    prompt_tokens,
+                    max_tokens,
+                    prefill_step_size,
+                    sampler=sampler,
+                    logits_processors=processors,
+                )
+
+            original_eos_ids = None
+            if ignore_eos or os.environ.get("MINIMLX_IGNORE_EOS") == "1":
+                original_eos_ids = getattr(self.tokenizer, "eos_token_ids", None)
+                self.tokenizer.eos_token_ids = set()
+            generated_tokens: list[int] = []
+            text_parts: list[str] = []
+            prefill_ms = decode_ms = 0.0
+            try:
+                for event in mtp_stream:
+                    if event["event"] == "delta":
+                        ids = [int(token) for token in event["token_ids"]]
+                        generated_tokens.extend(ids)
+                        text_parts.append(event["delta"])
+                        if event["delta"] or ids:
+                            yield {
+                                "event": "delta",
+                                "delta": event["delta"],
+                                "token_ids": ids,
+                            }
+                    else:
+                        prefill_ms = float(event["prefill_ms"])
+                        decode_ms = float(event["decode_ms"])
+            finally:
+                if original_eos_ids is not None:
+                    self.tokenizer.eos_token_ids = original_eos_ids
+            yield {
+                "event": "done",
+                "text": "".join(text_parts),
+                "usage": {
+                    "prompt_tokens": len(prompt_tokens),
+                    "completion_tokens": len(generated_tokens),
+                },
+                "metrics": {"prefill_ms": prefill_ms, "decode_ms": decode_ms},
+            }
+            return
+        if target is None:
+            from mlx_lm import stream_generate as generate
+
         if target is not None:
             if min_p != 0.0 or repetition_penalty != 1.0 or presence_penalty != 0.0 or frequency_penalty != 0.0:
                 raise ValueError("DFlash supports temperature, top-p, and top-k sampling only")

@@ -15,7 +15,12 @@ class MTPPromptPrimer:
         self.last_hidden = None
         drafter._next_position = 0
 
-    def add_chunk(self, input_ids: mx.array, hidden: mx.array) -> None:
+    def add_chunk(
+        self,
+        input_ids: mx.array,
+        hidden: mx.array,
+        input_embeddings: mx.array | None = None,
+    ) -> None:
         if input_ids.shape[1] == 0:
             return
         if self.pending_hidden is None:
@@ -24,18 +29,27 @@ class MTPPromptPrimer:
             if input_ids.shape[1] > 1:
                 tokens = input_ids[:, 1:].astype(self.token_dtype)
                 states = hidden[:, :-1, :]
+                embeddings = (
+                    input_embeddings[:, 1:, :]
+                    if input_embeddings is not None
+                    else None
+                )
             else:
                 tokens = None
         else:
             tokens = input_ids.astype(self.token_dtype)
             states = mx.concatenate([self.pending_hidden, hidden[:, :-1, :]], axis=1)
+            embeddings = input_embeddings
 
         if tokens is not None and tokens.shape[1]:
             self.last_hidden = self.drafter._forward_tokens(
-                tokens, states, self.token_dtype
+                tokens,
+                states,
+                self.token_dtype,
+                input_embeddings=embeddings,
             )
             # Bound deferred work and KV growth to this target-prefill chunk.
-            arrays = [self.last_hidden]
+            arrays = list(self.last_hidden)
             for cache in self.drafter._cache:
                 for name in ("keys", "values"):
                     value = getattr(cache, name, None)
@@ -55,7 +69,13 @@ class MTPPromptPrimer:
         self.last_hidden = self.drafter._forward_tokens(
             bonus, self.pending_hidden, self.token_dtype
         )
-        self.drafter._set_seed_from_hidden(self.last_hidden[:, -1:, :], sampler, greedy)
+        logits_hidden, pre_hc_hidden = self.last_hidden
+        self.drafter._set_seed_from_hidden(
+            logits_hidden[:, -1:, :], sampler, greedy
+        )
+        # The MTP head consumes the pre-mixer hidden state at the next step;
+        # it is distinct from the hidden state used by the LM head.
+        self.drafter._seed_hidden = pre_hc_hidden[:, -1:, ...]
 
 
 def prefill_mtp_from_target_hidden(
@@ -97,7 +117,7 @@ def prefill_mtp_from_target_hidden(
         # Materialize each chunk's MTP KV before building the next graph, as
         # the OMLX prompt-priming path does. This bounds the prefill graph and
         # prevents a long prompt from remaining one deferred head operation.
-        evals = [last_hidden]
+        evals = list(last_hidden)
         for cache in drafter._cache:
             for name in ("keys", "values"):
                 value = getattr(cache, name, None)
@@ -105,4 +125,6 @@ def prefill_mtp_from_target_hidden(
                     evals.append(value)
         mx.async_eval(evals)
 
-    drafter._set_seed_from_hidden(last_hidden[:, -1:, :], sampler, greedy)
+    logits_hidden, pre_hc_hidden = last_hidden
+    drafter._set_seed_from_hidden(logits_hidden[:, -1:, :], sampler, greedy)
+    drafter._seed_hidden = pre_hc_hidden[:, -1:, ...]

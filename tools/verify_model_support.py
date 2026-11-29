@@ -50,6 +50,32 @@ def _eos_ids(tokenizer):
     return {value} if isinstance(value, int) else set(value or ())
 
 
+def _language_model(model):
+    """Resolve a text model from MLX-LM's direct or outer model wrapper."""
+    language_model = getattr(model, "language_model", None)
+    if language_model is None:
+        inner_model = getattr(model, "model", None)
+        language_model = getattr(inner_model, "language_model", None)
+    if language_model is None:
+        raise TypeError(
+            f"{type(model).__name__} does not expose a language model"
+        )
+    return language_model
+
+
+def _decoder_layers(model):
+    language_model = _language_model(model)
+    layers = getattr(language_model, "layers", None)
+    if layers is None:
+        inner_model = getattr(language_model, "model", None)
+        layers = getattr(inner_model, "layers", None)
+    if layers is None:
+        raise TypeError(
+            f"{type(language_model).__name__} does not expose decoder layers"
+        )
+    return layers
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("model_dir", type=Path)
@@ -58,7 +84,7 @@ def main() -> None:
     parser.add_argument(
         "--compare-mtp-target-ar",
         action="store_true",
-        help="In MTP mode, also greedy-decode with the same MLX-VLM target as a control.",
+        help="In MTP mode, also greedy-decode with the same MLX-LM target as a control.",
     )
     parser.add_argument(
         "--mtp-test-force-eos-at",
@@ -161,8 +187,7 @@ def main() -> None:
             adapter, mode, forced_target_tokens
         )
     model = adapter.model
-    core = model.language_model.model
-    layers = core.layers
+    layers = _decoder_layers(model)
     linear_layers = sum(bool(getattr(layer, "is_linear", False)) for layer in layers)
     full_layers = len(layers) - linear_layers
     moe_layers = [
@@ -245,10 +270,7 @@ def main() -> None:
         print(f"q4_moe_expert_layers={q4_expert_layers}")
     print("family_adapter=Qwen35Adapter")
     if adapter._mtp_enabled:
-        print(
-            "mtp_verify_argmax="
-            + os.environ.get("MINIMLX_MTP_VERIFY_ARGMAX", "logits")
-        )
+        print("mtp_verifier=MiniMLX serial exact")
 
     if args.mtp_test_boundaries:
         if not adapter._mtp_enabled:
@@ -295,11 +317,11 @@ def main() -> None:
             raise RuntimeError("--compare-mtp-target-ar requires MTP mode")
         import mlx.core as mx
 
-        lm = adapter.model.language_model
+        lm = adapter._mtp_target_language_model
         # Clear positional memoization left by the MTP request; this is a fresh
         # single-request, single-row autoregressive control on the same target.
-        lm._rope_deltas = None
-        lm._position_ids = None
+        lm.model._rope_deltas = None
+        lm.model._position_ids = None
         cache = lm.make_cache()
         current = mx.array([result.prompt_tokens], dtype=mx.uint32)
         eos_ids = _eos_ids(adapter.tokenizer)
@@ -399,7 +421,7 @@ def _install_mtp_boundary_test_hook(adapter, mode, forced_target_tokens):
     """Install a test-only override around verifier argmax, not drafter argmax."""
     import mlx.core as mx
 
-    lm = adapter.model.language_model
+    lm = adapter._mtp_target_language_model
     original_argmax = lm.speculative_argmax_from_hidden
     original_verify_hidden = lm.speculative_verify_hidden
     original_adapter_argmax_hook = adapter._mtp_argmax_hook
@@ -468,7 +490,7 @@ def _install_mtp_boundary_test_hook(adapter, mode, forced_target_tokens):
 def _run_mtp_boundary_tests(runtime, adapter, prompt, max_tokens) -> None:
     import mlx.core as mx
 
-    lm = adapter.model.language_model
+    lm = adapter._mtp_target_language_model
     eos_ids = _eos_ids(adapter.tokenizer)
     if not eos_ids:
         raise RuntimeError("tokenizer exposes no EOS ids")

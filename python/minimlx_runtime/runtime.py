@@ -50,55 +50,99 @@ class Runtime:
     """Long-lived model runtime used by the future Rust supervisor."""
 
     def __init__(self) -> None:
-        from .adapters import MLXVLMAdapter, Qwen35Adapter
-        from .adapters.deepseek41 import DeepSeek41Adapter
+        from .adapters import (
+            DeepSeek41MLXLmAdapter,
+            Gemma4UnifiedAdapter,
+            Qwen35Adapter,
+            Qwen4VLAdapter,
+        )
+        from .adapters.mlx_lm_vision import MLXLMVisionAdapter
+        from .adapters.qwen25_vl import Qwen25VLAdapter
         from .adapters.mlx_lm_standard import StandardTextAdapter
 
         qwen35 = Qwen35Adapter()
-        mlx_vlm = MLXVLMAdapter()
-        deepseek41 = DeepSeek41Adapter()
+        gemma4_unified = Gemma4UnifiedAdapter()
+        mlx_lm_vision = MLXLMVisionAdapter()
+        qwen25_vl = Qwen25VLAdapter()
+        qwen4_vision = Qwen4VLAdapter()
         standard_text = StandardTextAdapter()
-        self.registry = ModelRegistry([qwen35, mlx_vlm, deepseek41, standard_text])
+        deepseek41_vision = DeepSeek41MLXLmAdapter()
+        adapters = [
+            qwen35,
+            gemma4_unified,
+            deepseek41_vision,
+            mlx_lm_vision,
+            qwen25_vl,
+            qwen4_vision,
+            standard_text,
+        ]
+        self.registry = ModelRegistry(adapters)
         self.adapters = {qwen35.name: qwen35}
         self.backend_adapters = {
             "qwen35-runtime": qwen35,
-            "mlx-vlm-runtime": mlx_vlm,
-            "deepseek41-mlx-vlm-runtime": deepseek41,
+            "mlx-lm-vision-runtime": mlx_lm_vision,
+            "deepseek41-mlx-lm-runtime": deepseek41_vision,
+            "gemma4-mlx-lm-vision-runtime": gemma4_unified,
+            "qwen25-mlx-lm-runtime": qwen25_vl,
             "mlx-lm-standard-runtime": standard_text,
+            "qwen4-mlx-lm-vision-runtime": qwen4_vision,
         }
         # The resolved plan selects the concrete loader. This lets the same
         # config architecture use a generic backend for one checkpoint identity
         # and a version-scoped specialization for another.
         self.provider_adapter_factories = {
             qwen35.name: qwen35.name,
-            "qwen35-vlm": qwen35.name,
-            "qwen38-vlm": mlx_vlm.name,
-            "mlx-vlm-generation": mlx_vlm.name,
-            "deepseek41-mlx-vlm": deepseek41.name,
+            "qwen35-minimlx-vision": qwen35.name,
+            mlx_lm_vision.name: mlx_lm_vision.name,
+            deepseek41_vision.name: deepseek41_vision.name,
+            gemma4_unified.name: gemma4_unified.name,
+            "gemma4-mlx-lm-vision": gemma4_unified.name,
+            qwen25_vl.name: qwen25_vl.name,
             standard_text.name: standard_text.name,
+            "mlx-lm-generic-causal-text": standard_text.name,
+            qwen4_vision.name: qwen4_vision.name,
         }
         self.component_loaders = {
             "qwen35-tokenizer-component": lambda adapter, _descriptor, _plan: adapter.tokenizer,
             "qwen35-text-weights-component": lambda adapter, _descriptor, _plan: adapter.model,
-            "qwen35-processor-component": lambda adapter, _descriptor, _plan: adapter.processor,
-            "qwen35-vision-encoder-component": lambda adapter, _descriptor, _plan: adapter.model,
+            "qwen35-processor-component": lambda adapter, _descriptor, _plan: (
+                adapter.processor
+                if adapter.processor is not None
+                else adapter._vision_backend
+            ),
+            "qwen35-vision-encoder-component": lambda adapter, _descriptor, _plan: (
+                adapter._vision_backend
+                if adapter._minimlx_vision_active
+                else adapter.model
+            ),
             "qwen35-mtp-draft-component": lambda adapter, _descriptor, _plan: adapter._mtp_draft_model,
+            "qwen4-mtp-draft-component": lambda adapter, _descriptor, _plan: adapter._qwen4_mtp_draft_model,
             "qwen35-dflash-draft-component": lambda adapter, _descriptor, _plan: adapter._dflash_draft_model,
             "dflash-draft-component": lambda adapter, _descriptor, _plan: adapter._dflash_draft_model,
             "mlx-lm-tokenizer-component": lambda adapter, _descriptor, _plan: adapter.tokenizer,
             "mlx-lm-text-weights-component": lambda adapter, _descriptor, _plan: adapter.model,
-            "mlx-vlm-tokenizer-component": lambda adapter, _descriptor, _plan: adapter.tokenizer,
-            "mlx-vlm-text-weights-component": lambda adapter, _descriptor, _plan: adapter.model,
-            "mlx-vlm-processor-component": lambda adapter, _descriptor, _plan: adapter.processor,
-            "mlx-vlm-vision-encoder-component": lambda adapter, _descriptor, _plan: adapter.model,
+            "mlx-lm-vision-encoder-component": lambda adapter, _descriptor, _plan: adapter.model,
+            "deepseek41-mlx-lm-vision-encoder-component": lambda adapter, _descriptor, _plan: adapter.model,
+            "gemma4-tokenizer-component": lambda adapter, _descriptor, _plan: adapter.tokenizer,
+            "gemma4-text-weights-component": lambda adapter, _descriptor, _plan: adapter.model,
+            "gemma4-processor-component": lambda adapter, _descriptor, _plan: adapter.processor,
+            "gemma4-vision-encoder-component": lambda adapter, _descriptor, _plan: adapter.model,
+            "qwen4-mlx-lm-processor-component": lambda adapter, _descriptor, _plan: adapter._vision_backend,
+            "qwen4-mlx-lm-vision-encoder-component": lambda adapter, _descriptor, _plan: adapter._vision_backend,
         }
         self.task_executors = {
             "qwen35-mlx-lm": self._execute_generation,
-            "qwen35-vlm": self._execute_generation,
-            "qwen38-vlm": self._execute_generation,
+            "qwen35-minimlx-vision": self._execute_generation,
             "mlx-lm-standard": self._execute_generation,
-            "mlx-vlm-generation": self._execute_generation,
+            "mlx-lm-generic-causal-text": self._execute_generation,
+            "mlx-lm-vision": self._execute_generation,
+            "deepseek41-mlx-lm-vision": self._execute_generation,
+            "gemma4-mlx-lm-vision": self._execute_generation,
+            "qwen25-mlx-lm-vision": self._execute_generation,
+            "qwen4-mlx-lm-vision": self._execute_generation,
         }
+        # Installed optional packages must not silently change routing;
+        # providers are registered explicitly by MiniMLX around MLX-LM.
         self.providers = builtin_provider_registry()
         self.resolver = CapabilityResolver(self.providers)
         self.adapter = None
@@ -118,12 +162,13 @@ class Runtime:
     def _environment() -> RuntimeEnvironment:
         backends = set()
         versions = {}
-        for package in ("mlx-lm", "mlx-vlm", "mlx-audio", "mlx-embeddings", "dflash"):
+        for package in ("mlx-lm", "mlx-audio", "mlx-embeddings", "dflash"):
             try:
                 versions[package] = importlib.metadata.version(package)
                 backends.add(package)
             except importlib.metadata.PackageNotFoundError:
                 pass
+
         mtp_draft_path = os.environ.get("MINIMLX_MTP_DRAFT_MODEL")
         dflash_draft_path = os.environ.get("MINIMLX_DFLASH_DRAFT_MODEL")
         if mtp_draft_path and dflash_draft_path:
@@ -218,6 +263,14 @@ class Runtime:
             },
         )
 
+    def _register_loaded_backend_aliases(self, loaded) -> None:
+        if getattr(loaded, "_minimlx_vision_active", False):
+            # Runtime.load() resolves a text request first. Make the same
+            # Qwen3.5 owner visible to later MLX-LM image/video plans rather
+            # than requiring a second model load or a separate vision backend.
+            self.adapters["qwen35-minimlx-vision"] = loaded
+            self.backend_adapters["qwen35-minimlx-vision-runtime"] = loaded
+
     def load(self, model_dir: str | Path) -> None:
         descriptor = describe_model(model_dir)
         request = InferenceRequest(
@@ -229,8 +282,8 @@ class Runtime:
             ),
             # Supplying a draft checkpoint is an explicit request for MTP, not
             # an opportunistic acceleration. If initialization fails, surface
-            # the actual MTP error instead of falling back after partially
-            # importing MLX-VLM and leaving two MLX binding states behind.
+            # the actual MTP error instead of falling back after partial MTP
+            # initialization and leaving two MLX binding states behind.
             accelerations=(
                 frozenset(
                     {Acceleration.MTP}
@@ -397,6 +450,7 @@ class Runtime:
         self.execution_plan = plan
         self.adapters[plan.family_adapter] = loaded
         self.backend_adapters[plan.backend_adapter] = loaded
+        self._register_loaded_backend_aliases(loaded)
         if old_adapter is not None and old_adapter is not loaded:
             if old_instance is not None:
                 old_instance.unload()
@@ -552,7 +606,7 @@ class Runtime:
         if image_parts or video_parts:
             if any(part.modality not in (Modality.TEXT, Modality.IMAGE, Modality.VIDEO) for part in parts):
                 raise NotImplementedError(
-                    "VLM generation currently accepts text, image, and video parts only"
+                    "Multimodal generation currently accepts text, image, and video parts only"
                 )
             if image_parts and video_parts and getattr(
                 getattr(getattr(adapter, "model", None), "config", None),
@@ -560,7 +614,7 @@ class Runtime:
                 None,
             ) == "qwen3_5":
                 raise NotImplementedError(
-                    "the mlx-vlm Qwen3.5 backend does not currently support mixing image and video inputs in one request"
+                    "Qwen3.5 image and video inputs cannot be mixed in one request yet"
                 )
             images = image_parts
             max_images = max(1, int(os.environ.get("MINIMLX_MAX_IMAGE_COUNT", "16")))
@@ -577,13 +631,15 @@ class Runtime:
                 raise ValueError("chat_template_kwargs must be an object")
             if request.stream:
                 raise NotImplementedError("streaming image generation is not supported yet")
-            prompt = Runtime._vlm_messages(request)
+            prompt = Runtime._multimodal_messages(request)
             result = _call_with_optional_kwargs(adapter.generate_multimodal,
                 prompt,
                 images,
                 int(request.options.get("max_tokens", 16)),
                 request.options.get("prefill_step_size", 2048),
                 request.session_id,
+                context_tokens=request.options.get("context_tokens"),
+                max_context_tokens=request.options.get("max_context_tokens"),
                 temperature=float(request.options.get("temperature", 0.0)),
                 top_p=float(request.options.get("top_p", 1.0)),
                 top_k=int(request.options.get("top_k", 0)),
@@ -610,42 +666,21 @@ class Runtime:
                 )
                 if formatted_prompt is not None:
                     prompt = formatted_prompt
-            if getattr(adapter, "_vlm_enabled", False):
-                prompt_tokens, generated, text, prefill_ms, decode_ms = (
-                    _call_with_optional_kwargs(adapter.generate_multimodal,
-                        Runtime._vlm_messages(request),
-                        [],
-                        int(request.options.get("max_tokens", 16)),
-                        int(request.options.get("prefill_step_size", 2048)),
-                        request.session_id,
-                        request.options.get("context_tokens"),
-                        temperature=float(request.options.get("temperature", 0.0)),
-                        top_p=float(request.options.get("top_p", 1.0)),
-                        top_k=int(request.options.get("top_k", 0)),
-                        min_p=float(request.options.get("min_p", 0.0)),
-                        repetition_penalty=float(request.options.get("repetition_penalty", 1.0)),
-                        presence_penalty=float(request.options.get("presence_penalty", 0.0)),
-                        frequency_penalty=float(request.options.get("frequency_penalty", 0.0)),
-                        max_context_tokens=request.options.get("max_context_tokens"),
-                        chat_template_kwargs=request.options.get("chat_template_kwargs", {}),
-                    )
-                )
-            else:
-                prompt_tokens, generated, text, prefill_ms, decode_ms = _call_with_optional_kwargs(adapter.generate,
-                    prompt,
-                    int(request.options.get("max_tokens", 16)),
-                    request.options.get("context_tokens"),
-                    int(request.options.get("prefill_step_size", 2048)),
-                    request.session_id,
-                    temperature=float(request.options.get("temperature", 0.0)),
-                    top_p=float(request.options.get("top_p", 1.0)),
-                    top_k=int(request.options.get("top_k", 0)),
-                    min_p=float(request.options.get("min_p", 0.0)),
-                    repetition_penalty=float(request.options.get("repetition_penalty", 1.0)),
-                    presence_penalty=float(request.options.get("presence_penalty", 0.0)),
-                    frequency_penalty=float(request.options.get("frequency_penalty", 0.0)),
-                    max_context_tokens=request.options.get("max_context_tokens"),
-                )
+            prompt_tokens, generated, text, prefill_ms, decode_ms = _call_with_optional_kwargs(adapter.generate,
+                prompt,
+                int(request.options.get("max_tokens", 16)),
+                request.options.get("context_tokens"),
+                int(request.options.get("prefill_step_size", 2048)),
+                request.session_id,
+                temperature=float(request.options.get("temperature", 0.0)),
+                top_p=float(request.options.get("top_p", 1.0)),
+                top_k=int(request.options.get("top_k", 0)),
+                min_p=float(request.options.get("min_p", 0.0)),
+                repetition_penalty=float(request.options.get("repetition_penalty", 1.0)),
+                presence_penalty=float(request.options.get("presence_penalty", 0.0)),
+                frequency_penalty=float(request.options.get("frequency_penalty", 0.0)),
+                max_context_tokens=request.options.get("max_context_tokens"),
+            )
         metrics = {
             "prefill_ms": prefill_ms,
             "decode_ms": decode_ms,
@@ -670,8 +705,8 @@ class Runtime:
         )
 
     @staticmethod
-    def _vlm_messages(request: InferenceRequest) -> list[dict]:
-        """Preserve OpenAI-style message/content ordering for mlx-vlm."""
+    def _multimodal_messages(request: InferenceRequest) -> list[dict]:
+        """Preserve OpenAI-style text/image/video ordering for model processors."""
         messages = []
         for message in request.messages:
             content = []
@@ -804,11 +839,13 @@ class Runtime:
         if any(part.frames is not None and len(part.frames) > max_frames for part in videos):
             raise ValueError(f"video exceeds MINIMLX_MAX_VIDEO_FRAMES ({max_frames})")
         for chunk in _call_with_optional_kwargs(backend.stream_multimodal,
-            Runtime._vlm_messages(request),
+            Runtime._multimodal_messages(request),
             images,
             int(request.options.get("max_tokens", 16)),
             int(request.options.get("prefill_step_size", 2048)),
             request.session_id,
+            context_tokens=request.options.get("context_tokens"),
+            max_context_tokens=request.options.get("max_context_tokens"),
             temperature=float(request.options.get("temperature", 0.0)),
             top_p=float(request.options.get("top_p", 1.0)),
             top_k=int(request.options.get("top_k", 0)),
@@ -826,10 +863,11 @@ class Runtime:
                 "delta": delta,
                 "token_ids": chunk["token_ids"],
             }
+        vision_metrics = getattr(backend, "vision_feature_cache_metrics", None)
         yield {
             "event": "done",
             "text": "".join(text),
-            "metrics": backend.vision_feature_cache_metrics(),
+            "metrics": vision_metrics() if callable(vision_metrics) else {},
         }
 
     def generate(

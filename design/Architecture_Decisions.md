@@ -1,5 +1,11 @@
 # MiniMLX architecture decisions (ADR-001)
 
+> Historical decision record for the framework + Qwen3.5 milestone. Its decisions
+> describing `MLXVLMAdapter` as the current vision baseline were superseded by the
+> MLX-LM migration begun in November 2026. Current routes and remaining parity gates
+> are tracked in [`MLX_VLM_Reduction_Plan.md`](MLX_VLM_Reduction_Plan.md); the
+> upstream comparison below remains historical evidence only.
+
 - Status: accepted for the framework + Qwen3.5 milestone
 - Scope: classification, routing, adapter boundaries, artifact composition, and extension policy
 - Review basis: upstream source/documentation inspected on 2026-09-27. Links below point to moving upstream branches/docs and are evidence for the observed design, not dependency pins.
@@ -58,25 +64,25 @@ to real task-level correctness tests.
    Its generation/MTP behavior proves end-to-end routing and legacy API
    compatibility; Qwen-specific cache/kernel details remain behind that family's
    adapter and do not change the generic task/modality model.
-9. **Vision requests follow the upstream message-to-embedding pipeline.**
+9. **Vision requests follow MLX-LM's processor-to-embedding contract.**
    The external request preserves ordered message content (`text` and `image`),
    the checkpoint's native chat template owns image-token expansion, and the
-   VLM backend owns image loading/preprocessing, vision-feature construction,
-   prefill injection, and ordinary token-id decode. MiniMLX must not synthesize
-   a fallback `<image>` marker because upstream oMLX documents that this can
-   produce a prompt/image-token mismatch. This follows oMLX's `vlm.py` and
-   `VLMModelAdapter` split and LM Studio's separate batched-vision model kit.
-10. **VLM families share one execution implementation.** The family-neutral
-    `MLXVLMAdapter` owns `mlx-vlm` loading, ordered message/template processing,
-    image validation, generation, and streaming. Qwen3.5 reuses this baseline;
-    its version-scoped vision/preprocessing cache is an optional optimization
-    overlay. New VL families should use the shared route first, adding family
-    code only for demonstrated correctness gaps and adding optimization overlays
-    only with measurable evidence.
-11. **Model execution is two stacked layers: a generic baseline plus optional
-    optimization overlays.** Every supported model has a complete baseline route
-    through the applicable upstream backend (MLX-LM, MLX-VLM, etc.); it remains
-    usable when all MiniMLX optimizations are disabled. An optimization requires
+   registered MiniMLX family processor/vision component prepares media and
+   embeddings for the MLX-LM target's `input_embeddings` generation path.
+   MiniMLX must not synthesize a fallback `<image>` marker because that can
+   produce a prompt/image-token mismatch. MLX-LM supplies the target model,
+   cache, and token generation APIs; MiniMLX owns only family-specific pieces
+   absent from the locked MLX-LM release.
+10. **Vision families share backend-neutral routing, not a VLM fallback.**
+    Registry resolution selects a supported MLX-LM target plus explicitly
+    registered MiniMLX processor/vision components. Each family may have a
+    different composition where checkpoint layout requires it. There is no
+    generic `mlx-vlm` fallback; a missing component is reported as unsupported
+    rather than silently selecting another package.
+11. **Model execution is a supported MLX-LM baseline plus optional MiniMLX
+    optimization overlays.** Every migrated model has a baseline route through
+    MLX-LM and its registered MiniMLX compatibility components; it remains
+    usable when MiniMLX optimizations are disabled. An optimization requires
     a measured baseline, a named bottleneck and method, correctness parity, a
     repeatable target metric, explicit applicability gates, and fallback to the
     same model's baseline. It composes with and reuses that baseline, replacing
@@ -89,35 +95,29 @@ to real task-level correctness tests.
 
 - Current types, registry, resolver, typed JSON protocol, Python worker, Rust DTOs,
   adapter factories, and component-plan selection implement the base contracts.
-- Built-in generation includes Qwen3.5, Qwen2 text, and the family-neutral
-  `mlx-vlm` vision route. The latter has MiniMLX device smoke coverage on
-  Qwen2.5-VL for text-only, single-image, multi-image, and streaming requests;
-  this does not imply every upstream `mlx-vlm` architecture is validated.
-  Other task families remain unsupported/dependency-blocked until their own
-  executor and correctness evidence are delivered.
+- Built-in text and vision generation use MLX-LM target/cache/generation APIs,
+  with MiniMLX family components for processor, vision weights, embeddings,
+  MRoPE, and SSD paging where those are not supplied by the locked MLX-LM
+  release. Qwen2.5-VL-7B and Qwen3.5-9B have device-level migration comparisons;
+  these do not imply that every registered family and mode has completed parity.
 - The baseline-plus-overlay architecture is implemented in route planning and
   loading: plans record baseline and optimization providers, Qwen3.5 loads the
-  standard MLX-LM/MLX-VLM baseline before applying its gated overlay, and a
-  failed optional overlay is retried on the baseline. Repository identity
-  excludes Qwen3.8 from Qwen3.5 providers and routes it to shared MLX-LM/MLX-VLM.
+  MLX-LM baseline before applying its gated overlay, and a failed optional
+  overlay is retried on that baseline. Qwen3.8-27B resolves to Qwen3.5
+  architecture providers from checkpoint metadata; Qwen4-Exp uses its separate
+  MLX-LM/MiniMLX route.
   Overlay installation coordination lives in `qwen35_overlay.py`; Qwen3.5-only
   optimization hooks, greedy decode, specialized generation, and profiling live
   in `qwen35_optimization.py` and are composed by the overlay. `Qwen35Adapter`
   owns model lifecycle and MTP/DFlash acceleration routing, not optimization
   algorithms.
-- VLM routes delegate the final generation loop to `mlx-vlm`; the native model
-  `get_input_embeddings` path performs multimodal prefill and token decode. A
-  MiniMLX-owned prefill adapter is still required before adding continuous
-  batching or claiming scheduler-level parity.
-- An opt-in bounded cache now stores prepared processor tensors separately from
-  prefix/KV state. Its key includes model identity, rendered prompt, image
-  identity, and local-file freshness metadata. It is intentionally not called
-  a KV cache; projected vision-feature reuse is delegated to the upstream
-  `mlx-vlm.VisionFeatureCache` described below.
-- The Qwen VLM adapter now also passes an upstream `mlx-vlm.VisionFeatureCache`
-  into generation. This is the actual projected-feature cache used by the
-  backend; the MiniMLX processor cache remains a separate optional layer and
-  is cleared with the model instance.
+- Multimodal prefill and streaming are assembled from registered MiniMLX
+  processor/vision components and MLX-LM's `input_embeddings` generation path.
+  Production no longer delegates generation or projected-feature cache to
+  `mlx-vlm`; family/mode parity gates remain tracked in the migration plan.
+- MiniMLX's bounded multimodal session cache stores prepared processor data
+  separately from MLX-LM prefix/KV state. Keys include model identity, rendered
+  prompt, and media identity; cache lifetime and invalidation are MiniMLX-owned.
 - Device-side Qwen3.5 MTP now produces the same target greedy token sequence
   under `--compare-mtp-target-ar` and reports `compatibility=PASS` through the
   new plan; forced-rejection continuation and EOS boundary tests also pass.

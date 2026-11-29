@@ -26,7 +26,6 @@ def main():
     os.environ["MINIMLX_IGNORE_EOS"] = "1"
     os.environ.pop("MINIMLX_DISABLE_EMBEDDED_MTP", None)
     from minimlx_runtime.runtime import Runtime
-    from mlx_vlm.speculative.common import speculative_stats_snapshot, speculative_stats_since
     import mlx.core as mx
 
     model = Path(args.model).expanduser()
@@ -36,12 +35,13 @@ def main():
     print(f"Loading {model}", flush=True)
     runtime.load(str(model))
     adapter = runtime.adapter
-    if not getattr(adapter, "_mtp_enabled", False):
-        raise RuntimeError("Embedded MTP is not enabled")
+    draft = getattr(adapter, "_qwen4_mtp_draft_model", None)
+    if draft is None:
+        raise RuntimeError("MiniMLX Qwen4 MTP is not enabled")
     if args.draft_total is not None:
         if args.draft_total < 2:
             parser.error("draft-total must be at least 2")
-        adapter._mtp_draft_model.default_runtime_block_size = args.draft_total
+        draft.config.block_size = args.draft_total
     corpus = (Path(__file__).resolve().parents[1] / "Resources/BenchmarkCorpus/code_python.txt").read_text()
     if any(offset < 0 or offset >= len(corpus) for offset in args.offsets):
         parser.error("every offset must be inside the code corpus")
@@ -57,15 +57,16 @@ def main():
     for offset in args.offsets:
         previous = None
         for repetition in range(args.repeat):
-            snapshot = speculative_stats_snapshot(adapter._mtp_draft_model)
             start = time.perf_counter()
             result = runtime.generate(prompt_at(offset), context_tokens=args.context,
                                       max_tokens=args.tokens, prefill_step_size=args.step)
             elapsed = time.perf_counter() - start
-            rounds, accepted, drafted = speculative_stats_since(adapter._mtp_draft_model, snapshot)
             count = len(result.generated_tokens)
             rate = count * 1000 / result.decode_ms if result.decode_ms else 0.0
             match = previous is None or previous == result.generated_tokens
+            rounds = len(draft.accept_lens)
+            accepted = sum(draft.accept_lens)
+            drafted = sum(draft.draft_lens)
             rates.append(rate)
             print(f"offset={offset} run={repetition + 1} tokens={count} tps={rate:.2f} "
                   f"decode_s={result.decode_ms / 1000:.2f} wall_s={elapsed:.2f} "

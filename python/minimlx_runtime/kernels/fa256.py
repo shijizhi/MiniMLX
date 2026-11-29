@@ -144,26 +144,19 @@ def install_fa256_force_fused(min_query_tokens: int = 1024) -> bool:
 
 
 def install_native_fa256_prefill(min_query_tokens: int = 1024) -> bool:
-    """Route supported mlx-lm and mlx-vlm Qwen FA-256 prefills natively."""
+    """Route loaded Qwen FA-256 attention implementations natively."""
     if os.environ.get("MINIMLX_ENABLE_NATIVE_FA256_PREFILL") != "1":
         return False
-    bases = []
-    try:
-        from mlx_lm.models import base as lm_base
-
-        bases.append(lm_base)
-    except ImportError:
-        pass
-    # The MTP path loads Qwen3.5 through mlx-vlm. Its language module imports
-    # scaled_dot_product_attention from this separate base module, so patching
-    # mlx-lm alone leaves VLM prefill on stock SDPA.
-    try:
-        from mlx_vlm.models import base as vlm_base
-
-        if vlm_base not in bases:
-            bases.append(vlm_base)
-    except ImportError:
-        pass
+    # Discover provider-owned base modules that are already loaded. This
+    # patches the active implementation without importing an optional model
+    # provider merely to find its duplicate SDPA binding.
+    bases = [
+        module
+        for name, module in list(sys.modules.items())
+        if module is not None
+        and name.endswith(".models.base")
+        and callable(getattr(module, "scaled_dot_product_attention", None))
+    ]
     pending_bases = [
         module
         for module in bases
@@ -242,9 +235,8 @@ def install_native_fa256_prefill(min_query_tokens: int = 1024) -> bool:
         base.scaled_dot_product_attention = patched
         base._minimlx_native_fa256_installed = True
         base._minimlx_native_fa256_original = stock
-        prefixes = ("mlx_lm.models.", "mlx_vlm.models.")
         for name, module in list(sys.modules.items()):
-            if module is None or not name.startswith(prefixes):
+            if module is None or ".models." not in name:
                 continue
             if getattr(module, "scaled_dot_product_attention", None) is stock:
                 module.scaled_dot_product_attention = patched

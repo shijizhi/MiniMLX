@@ -126,3 +126,75 @@ class EngramPageStore:
             length=count * row_bytes,
             shape=(count, *region.shape[1:]),
         )
+
+    def read_rows(self, tensor: str, rows):
+        """Read selected first-axis rows, coalescing adjacent row indices.
+
+        Engram hashes address a sparse set of rows in tables too large to
+        materialize.  Sorting only the I/O plan (not the returned result)
+        lets the mmap-backed session combine neighboring rows into fewer
+        reads while preserving the caller's order and duplicate indices.
+        """
+        import numpy as np
+
+        if tensor not in self.tensors:
+            raise KeyError(f"tensor is not an Engram tensor: {tensor}")
+        region = self.session.store.region(tensor)
+        if not region.shape:
+            raise ValueError(f"Engram tensor has no shape metadata: {tensor}")
+        row_count = int(region.shape[0])
+        raw_requested = np.asarray(rows)
+        if raw_requested.ndim != 1 or raw_requested.dtype.kind not in "iu":
+            raise ValueError("Engram row indices must be a one-dimensional sequence")
+        if raw_requested.dtype.kind == "u" and raw_requested.size and np.any(
+            raw_requested >= row_count
+        ):
+            raise ValueError("Engram row index is outside the tensor")
+        requested = raw_requested.astype(np.int64, copy=False)
+        if requested.size == 0:
+            dtype = np.uint8 if str(region.dtype).startswith("F8_") else None
+            if dtype is None:
+                # Ask the session for its canonical dtype mapping without
+                # reading model data; empty results are uncommon in decode.
+                dtype = self.session.read_array_slice(
+                    tensor, offset=0, length=0,
+                    shape=(0, *region.shape[1:]),
+                ).dtype
+            return np.empty((0, *region.shape[1:]), dtype=dtype)
+        if np.any(requested < 0) or np.any(requested >= row_count):
+            raise ValueError("Engram row index is outside the tensor")
+        row_bytes, remainder = divmod(int(region.length), row_count)
+        if remainder:
+            raise ValueError("Engram tensor byte length is not divisible by row count")
+
+        unique_sorted = np.unique(requested)
+        runs: list[tuple[int, int]] = []
+        run_start = previous = int(unique_sorted[0])
+        for value in unique_sorted[1:]:
+            current = int(value)
+            if current != previous + 1:
+                runs.append((run_start, previous + 1))
+                run_start = current
+            previous = current
+        runs.append((run_start, previous + 1))
+
+        pieces = []
+        for start, stop in runs:
+            pieces.append(
+                self.session.read_array_slice(
+                    tensor,
+                    offset=start * row_bytes,
+                    length=(stop - start) * row_bytes,
+                    shape=(stop - start, *region.shape[1:]),
+                )
+            )
+        selected_rows = np.concatenate(pieces, axis=0)
+        unique_to_output = {
+            int(row): index for index, row in enumerate(unique_sorted)
+        }
+        sorted_positions = np.fromiter(
+            (unique_to_output[int(row)] for row in requested),
+            dtype=np.intp,
+            count=requested.size,
+        )
+        return selected_rows[sorted_positions]

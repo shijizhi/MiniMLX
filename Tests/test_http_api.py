@@ -107,7 +107,7 @@ class HttpApiTests(unittest.TestCase):
         total = 32 * GIB
         admission = InferenceAdmission(
             1,
-            memory_reader=lambda: MemorySnapshot(total, 4 * GIB, 28 * GIB, "test"),
+            memory_reader=lambda: MemorySnapshot(total, 2 * GIB, 30 * GIB, "test"),
             additional_reserve_bytes=context_cache,
         )
         self.assertEqual(admission.acquire().code, "memory_pressure")

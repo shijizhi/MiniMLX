@@ -39,7 +39,7 @@ class Qwen35PerformanceOverlay(Qwen35OptimizationMixin):
         ):
             from ..kernels.gdn_decode import install_gdn_decode_custom_recurrence
 
-            if not install_gdn_decode_custom_recurrence():
+            if not install_gdn_decode_custom_recurrence(self.model):
                 raise RuntimeError(
                     "GDN recurrence experiment could not install its dispatch hooks"
                 )
@@ -84,15 +84,20 @@ class Qwen35PerformanceOverlay(Qwen35OptimizationMixin):
             )
             self._prefix_cache = PrefixCache(self.model, max_bytes)
 
-    def install_vlm(self) -> None:
+    def install_vision(self) -> None:
+        """Install Qwen3.5 vision optimizations on the MiniMLX vision route."""
         self._install_gdn_decode_conv_silu(self.model)
-        from mlx_vlm.vision_cache import VisionFeatureCache
+        from ..vision_feature_cache import VisionFeatureCache
 
         self._vision_feature_cache = VisionFeatureCache(
             max_size=max(
                 1, int(os.environ.get("MINIMLX_VISION_FEATURE_CACHE_SIZE", "20"))
             )
         )
+        # The MLX-LM vision backend reads the cache from the host adapter.
+        # Keep one shared instance so the migrated path actually reuses the
+        # projected features and reports the same counters as the overlay.
+        self.host._vision_feature_cache = self._vision_feature_cache
 
     def generate(self, *args, **kwargs):
         """Run Qwen3.5's specialized generation over the loaded baseline model."""

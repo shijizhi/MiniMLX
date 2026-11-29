@@ -2,6 +2,9 @@
 
 > 早期 runtime 架构记录。当前权威的全任务/全模态分层和实施路线见
 > [`Universal_Model_Support_Architecture.md`](Universal_Model_Support_Architecture.md)。
+> 本文中的 MLX-VLM backend、通用视觉 fallback 与 Qwen3.5 VLM baseline 是历史状态，
+> 已由 MLX-LM target + MiniMLX vision components 的迁移方向取代；当前实施和验收门槛见
+> [`MLX_VLM_Reduction_Plan.md`](MLX_VLM_Reduction_Plan.md)。
 
 ## 目标
 
@@ -53,11 +56,12 @@ Python Runtime Service
             v
 Execution Plan
             |
-            +-- Generic baseline (MLX-LM / MLX-VLM)
+            +-- Generic baseline (MLX-LM)
             |       |
             |       +-- Optional, composable optimization providers
             |               (version-scoped kernels / cache / prefill / decode)
-            +-- Family adapter only for a demonstrated structural/correctness gap
+            +-- MiniMLX family adapter for demonstrated structural/correctness gaps
+                    (including processor and vision components where MLX-LM lacks them)
             v
 MLX Python / custom Metal kernels
 ```
@@ -76,9 +80,10 @@ ModelDescriptor(
 ```
 
 发现器读取 `config.json`、quantization、layer types、MTP 和多模态元数据；Resolver
-根据请求和可用 provider 构造执行计划。普通文本模型默认使用通用 MLX-LM 基线，
-多模态模型按已验证的请求能力选择通用 MLX-VLM 等基线。未知或不安全的 remote code
-默认拒绝，除非用户明确允许。
+根据请求和可用 provider 构造执行计划。文本与多模态 target 均以 MLX-LM 为上游基线；
+对已登记的视觉家族，MiniMLX 仅补足该 MLX-LM 版本缺少的 processor、vision tower 装配、
+位置编码或输入 embedding 接口。没有对应且已验证的 MLX-LM/MiniMLX 路径时，模型应报告
+不支持，不再回退到通用 MLX-VLM。未知或不安全的 remote code 默认拒绝，除非用户明确允许。
 
 ### 2. 通用基线与可选性能叠加
 
@@ -89,8 +94,9 @@ ModelDescriptor(
 自动启用的优化失败时回到同一模型的基线；用户显式要求的优化失败则报告错误。
 
 Qwen3.5 与 Qwen3.8 的优化身份必须分开。Llama 默认只走通用 MLX-LM 基线。当前
-`Qwen35Adapter` 是版本专用协调入口：它持有独立 MLX-LM/MLX-VLM 基线实例，并负责
-模型加载/卸载、版本匹配与 MTP/DFlash 路由。`qwen35_overlay.py` 负责把性能层接到
+`Qwen35Adapter` 是版本专用协调入口：它持有 MLX-LM target，并负责
+模型加载/卸载、版本匹配与 MTP/DFlash 路由；视觉请求由 MiniMLX 视觉组件接到同一 target。
+`qwen35_overlay.py` 负责把性能层接到
 基线；`qwen35_optimization.py` 持有 Qwen3.5 专用 hooks、自定义生成和 profiling 算法。
 优化层通过 host 引用访问基线状态，不拥有权重和模型生命周期。
 

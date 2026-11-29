@@ -18,7 +18,7 @@ CapabilityResolver
 ExecutionPlan
     ├── Task Adapter       请求语义、输入输出、结果转换
     ├── Family Adapter     模型结构和家族特有的权重/cache/forward 语义
-    ├── Backend Adapter    mlx-lm、mlx-vlm、mlx-audio 或 MiniMLX 原生执行后端
+    ├── Backend Adapter    MLX-LM、mlx-audio 或 MiniMLX 原生执行后端
     └── Component Adapter  processor、vision/audio encoder、projector、drafter 等
 ```
 
@@ -26,8 +26,8 @@ ExecutionPlan
 
 | 概念 | 负责什么 | 不负责什么 |
 |---|---|---|
-| `mlx-lm` | 通用文本模型的加载和生成后端 | 不负责判断 MiniMLX 的任务能力和发布状态 |
-| `mlx-vlm` | 通用视觉语言加载、预处理和生成后端 | 不代表每个 VLM 家族都已经完成验证 |
+| `mlx-lm` | 文本 target、加载/生成，以及其已提供的 processor 和视觉模型原语 | 不负责判断 MiniMLX 的任务能力和发布状态；未提供的视觉拼装由最小的 MiniMLX 组件完成 |
+| MiniMLX vision components | 为 MLX-LM target 接入模型专属 processor、视觉权重、输入 embedding 和 cache 语义 | 不创建另一套通用推理后端，也不改变模型支持状态 |
 | Family Adapter | 只有模型结构确实需要时，处理家族差异 | 不应因为模型名字不同就自动新增 |
 | `CapabilityResolver` | 根据请求、检查点、依赖和硬件选择计划 | 不加载权重，不执行推理 |
 | `ExecutionPlan` | 固化本次加载和执行的所有选择 | 不应在 adapter 内重新猜测路由 |
@@ -79,9 +79,9 @@ InferenceRequest + ModelDescriptor + RuntimeEnvironment
 当前几个已有实现的代码位置与目标架构的关系：
 
 - `StandardTextAdapter`（`adapters/mlx_lm_standard.py`）：MLX-LM 文本家族共用基线；Llama、Qwen2/3 等已列入通用家族目录的模型使用该基线，不因家族名称增加模型专属 adapter；
-- `Qwen35Adapter`：Qwen3.5 的版本专用协调器。普通文本/VLM路径先加载 `StandardTextAdapter` 或 `MLXVLMAdapter` 基线，再按计划应用 `qwen35-performance-overlay`；自动启用的 overlay 初始化失败时 Runtime 重新解析并使用未优化基线，专项环境选项明确请求的优化失败则直接报告。`adapters/qwen35_overlay.py` 负责叠加/回退协调，`adapters/qwen35_optimization.py` 持有版本专用 hooks、视觉特征缓存、自定义生成和 profiling 算法；MTP/DFlash 仍按独立 acceleration 计划处理；
-- `MLXVLMAdapter`：家族无关的 `mlx-vlm` 视觉语言基线，Qwen3.5 复用其加载、processor、消息处理和生命周期；性能 hooks 由独立 overlay 提供；
-- Qwen3.8 当前检查点配置会被上游识别为 `qwen3_5`，但 `.minimlx-repo-id` 中的模型身份用于排除 Qwen3.5 专用 provider：文本走通用 MLX-LM，媒体输入走通用 MLX-VLM。这不意味着它属于 Qwen3.5 性能优化范围。Qwen3.8 专项优化必须按独立身份/版本登记；无单独测量与方法时只使用通用基线/通用 VLM 能力。
+- `Qwen35Adapter`：Qwen3.5 的版本专用协调器，复用 MLX-LM target 和 MiniMLX vision components，并按计划应用 `qwen35-performance-overlay`；自动启用的 overlay 初始化失败时 Runtime 重新解析并使用未优化基线，专项环境选项明确请求的优化失败则直接报告。`adapters/qwen35_overlay.py` 负责叠加/回退协调，`adapters/qwen35_optimization.py` 持有版本专用 hooks、视觉特征缓存、自定义生成和 profiling 算法；MTP/DFlash 仍按独立 acceleration 计划处理；
+- `StandardTextAdapter` 与 MiniMLX vision components：已登记的视觉家族使用 MLX-LM target；组件仅补齐该锁定 MLX-LM 版本没有提供的模型专属 processor、视觉模块装配或输入 embedding 桥接。已注册能力以 `registry.py` 和迁移计划为准，不存在通用 mlx-vlm fallback；
+- Qwen3.8 当前检查点配置可能被上游识别为 `qwen3_5`，但 `.minimlx-repo-id` 中的模型身份用于排除 Qwen3.5 专用 provider：文本使用 MLX-LM，已登记的媒体输入使用 MLX-LM target 加 MiniMLX vision components。Qwen3.8 专项优化必须按独立身份/版本登记；无单独测量与方法时只使用通用基线。
 
 上述实现不能反过来改变架构原则：Qwen3.5 是垂直验证样本，不是所有模型的
 路由模板。Qwen2.5 的既有验证记录描述的是通用基线上的模型兼容证据，不定义专属
@@ -95,7 +95,7 @@ Qwen2 优化层。
 
 1. 是否是已有 family adapter 的同一结构，只是尺寸、量化或 checkpoint 变体；
 2. 是否可以走现有通用文本 task/backend provider；
-3. 是否可以走现有 `MLXVLMAdapter`；
+3. MLX-LM 当前版本是否已提供所需 target、processor、cache 和生成接口；
 4. 是否只是缺少组件声明、架构别名或 provider registration；
 5. 最后才判断是否需要新的 family adapter。
 

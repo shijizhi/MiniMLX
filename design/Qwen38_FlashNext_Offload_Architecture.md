@@ -3,7 +3,7 @@
 ## 目标
 
 为 MiniMLX 增加一条独立的 Qwen3.8-Flash-Next 执行路径，使总权重超过当前统一内存时
-仍可以在 Apple Silicon 上运行，同时保持通用 MLX-LM/MLX-VLM 路径不变。
+仍可以在 Apple Silicon 上运行，同时保持 MLX-LM 普通加载路径不变。
 
 这条路径综合两个公开方向：
 
@@ -226,7 +226,7 @@ UI 应显示：
 3. 建立 `OffloadPlan`、`ResidentBudget` 和 `MmapWeightStore` 的无设备单元测试。
 4. 实现 PLE shard 的只读映射与页级统计。
 5. 用小型 fixture 验证 PLE lookup 的 reference/streaming 一致性。
-6. 再决定是复用 mlx-vlm 的 qwen4_exp 执行器，还是建立 MiniMLX family adapter。
+6. 采用 MLX-LM 的 Qwen4-Exp target；MiniMLX family adapter 只承接其 loader 未提供的 SSD 分页边界，不复制上游模型执行器。
 
 ## 参考资料
 

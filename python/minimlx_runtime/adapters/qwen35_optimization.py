@@ -203,30 +203,139 @@ class Qwen35OptimizationMixin:
         install_q4_native_mlp(self.model, min_tokens=1024)
 
     def _install_gdn_prefill_kernel(self) -> None:
-        """Route supported Qwen GDN prefills through MiniMLX's kernel.
+        """Route supported MLX-LM Qwen3.5 GDN prefills through MiniMLX's kernel.
 
-        The patch is intentionally narrow: the custom dispatcher returns to
-        mlx-lm for decode, masks, vector gating, and unsupported dimensions.
-        Set MINIMLX_DISABLE_CUSTOM_GDN=1 to make the baseline explicit.
+        MLX-LM imports ``gated_delta_update`` into its Qwen3.5 layer module;
+        patch that model-family alias rather than the removed VLM module path.
+        Unsupported shapes, decode, masks, and non-default recurrence modes
+        continue through MLX-LM unchanged.
         """
         if os.environ.get("MINIMLX_DISABLE_CUSTOM_GDN") == "1":
             return
-        from mlx_lm.models import gated_delta
+        import importlib
+
         from ..kernels.gdn import gated_delta_prefill
 
-        if getattr(gated_delta, "_minimlx_gdn_installed", False):
-            return
+        # MLX-LM's Qwen3.5 target has appeared with both a direct
+        # ``language_model.model.layers`` wrapper and the current native
+        # ``model.language_model.layers`` tree. Walk only known model-wrapper
+        # edges and select the actual decoder list by its GDN structure; a
+        # wrapper's unrelated ``layers`` property must not mask the target.
+        pending = [(self.model, 0)]
+        visited: set[int] = set()
+        gdn_layers = []
+        while pending:
+            node, depth = pending.pop(0)
+            if node is None or id(node) in visited:
+                continue
+            visited.add(id(node))
+            layers = getattr(node, "layers", None)
+            if isinstance(layers, (list, tuple)):
+                candidates = [
+                    getattr(layer, "linear_attn", None)
+                    for layer in layers
+                ]
+                matching = [layer for layer in candidates if layer is not None]
+                if matching:
+                    gdn_layers = matching
+                    break
+            if depth < 4:
+                for attribute in ("model", "language_model", "text_model"):
+                    child = getattr(node, attribute, None)
+                    if child is not None:
+                        pending.append((child, depth + 1))
+        if not gdn_layers:
+            raise RuntimeError(
+                "MLX-LM Qwen3.5 model exposes no decoder layers with "
+                "linear_attn for the requested GDN prefill optimization; "
+                f"target={type(self.model).__module__}.{type(self.model).__name__}"
+            )
 
-        stock_kernel = gated_delta.gated_delta_kernel
+        recurrent = importlib.import_module("mlx_lm.layers.recurrent")
+        installed_modules = set()
+        for layer in gdn_layers:
+            module_name = type(layer).__module__
+            if module_name in installed_modules:
+                continue
+            installed_modules.add(module_name)
+            layer_module = importlib.import_module(module_name)
+            if getattr(layer_module, "_minimlx_gdn_prefill_installed", False):
+                continue
+            stock_update = getattr(layer_module, "gated_delta_update", None)
+            if not callable(stock_update):
+                raise RuntimeError(
+                    f"MLX-LM Qwen3.5 layer module {module_name!r} does not expose "
+                    "its imported gated_delta_update function"
+                )
 
-        def dispatch(q, k, v, g, beta, state, mask=None):
-            candidate = gated_delta_prefill(q, k, v, g, beta, state, mask)
-            if candidate is not None:
-                return candidate
-            return stock_kernel(q, k, v, g, beta, state, mask)
+            def make_dispatch(stock_update):
+                def dispatch(
+                    q,
+                    k,
+                    v,
+                    a,
+                    b,
+                    A_log,
+                    dt_bias,
+                    state=None,
+                    mask=None,
+                    *,
+                    use_kernel=True,
+                    lower_bound=None,
+                    allow_neg_eigval=False,
+                ):
+                    eligible = (
+                        use_kernel
+                        and lower_bound is None
+                        and not allow_neg_eigval
+                        and mask is None
+                        and q.ndim == 4
+                        and q.shape[1] >= 16
+                        and q.shape[-1] == 128
+                        and v.shape[-1] % 32 == 0
+                    )
+                    if eligible:
+                        import mlx.core as mx
 
-        gated_delta.gated_delta_kernel = dispatch
-        gated_delta._minimlx_gdn_installed = True
+                        eligible = (
+                            mx.default_device() == mx.gpu
+                            and mx.metal.is_available()
+                            and (state is None or state.dtype == mx.float32)
+                        )
+                        if eligible:
+                            if state is None:
+                                batch, _, _, key_dim = q.shape
+                                value_heads, value_dim = v.shape[-2:]
+                                state = mx.zeros(
+                                    (batch, value_heads, value_dim, key_dim),
+                                    dtype=mx.float32,
+                                )
+                            g = recurrent.compute_g(A_log, a, dt_bias)
+                            beta = mx.sigmoid(b)
+                            candidate = gated_delta_prefill(
+                                q, k, v, g, beta, state, mask
+                            )
+                            if candidate is not None:
+                                return candidate
+                    return stock_update(
+                        q,
+                        k,
+                        v,
+                        a,
+                        b,
+                        A_log,
+                        dt_bias,
+                        state,
+                        mask,
+                        use_kernel=use_kernel,
+                        lower_bound=lower_bound,
+                        allow_neg_eigval=allow_neg_eigval,
+                    )
+
+                return dispatch
+
+            layer_module.gated_delta_update = make_dispatch(stock_update)
+            layer_module._minimlx_gdn_prefill_installed = True
 
     def _generate_greedy_fast(
         self,
@@ -1122,9 +1231,7 @@ class Qwen35OptimizationMixin:
             return None
         cached = self._vision_feature_cache.get(images)
         if cached is not None:
-            self._vision_feature_cache_hits += 1
             return cached
-        self._vision_feature_cache_misses += 1
         import mlx.core as mx
 
         dtype = vision_tower.patch_embed.proj.weight.dtype
@@ -1133,15 +1240,9 @@ class Qwen35OptimizationMixin:
         features, _ = vision_tower(pixel_values, grid_thw)
         mx.eval(features)
         self._vision_feature_cache.put(images, features)
-        self._vision_feature_cache_stores += 1
         return features
 
     def vision_feature_cache_metrics(self) -> dict[str, int]:
-        return {
-            "hits": self._vision_feature_cache_hits,
-            "misses": self._vision_feature_cache_misses,
-            "stores": self._vision_feature_cache_stores,
-            "entries": len(getattr(self._vision_feature_cache, "_cache", {}))
-            if self._vision_feature_cache is not None
-            else 0,
-        }
+        if self._vision_feature_cache is None:
+            return {"hits": 0, "misses": 0, "stores": 0, "entries": 0}
+        return self._vision_feature_cache.metrics()

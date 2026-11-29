@@ -1,11 +1,8 @@
-"""Prepare a managed mlx-vlm expert store alongside its source checkpoint."""
+"""Prepare a managed MiniMLX SSD expert store alongside its source checkpoint."""
 from __future__ import annotations
 
 import json
-import os
-import shutil
 import sys
-import tempfile
 from pathlib import Path
 
 
@@ -22,50 +19,13 @@ def prepare(source: Path) -> Path:
                   and text.get("num_hidden_layers") == 40)
     if config.get("model_type") != "qwen4_exp" and not qwen35_moe:
         raise ValueError("SSD preparation supports Qwen Flash Next and Qwen3.5/3.6 35B-A3B MLX checkpoints")
-    from mlx_vlm import moe_offload
+    if config.get("model_type") == "qwen4_exp":
+        from .qwen4_paging import prepare_qwen4_ssd_checkpoint
 
-    # The upstream classifier groups experts by layer number alone. The MTP
-    # head also has a layer 0, which must not overwrite the target's layer 0.
-    # Keep the head intact in the resident checkpoint until it has its own
-    # paging implementation.
-    upstream_plan = moe_offload.plan
+        return prepare_qwen4_ssd_checkpoint(source)
+    from .qwen35_paging import prepare_qwen35_ssd_checkpoint
 
-    def target_only_plan(names):
-        names = list(names)
-        mtp_prefixes = ("mtp.", "language_model.mtp.", "model.mtp.")
-        mtp = [name for name in names if name.startswith(mtp_prefixes)]
-        result = upstream_plan([name for name in names if not name.startswith(mtp_prefixes)])
-        result["resident"] = sorted(result["resident"] + mtp)
-        return result
-
-    staging = Path(tempfile.mkdtemp(prefix=".minimlx-ssd-preparing-", dir=source))
-    print(f"Preparing SSD copy in {staging}", flush=True)
-    try:
-        moe_offload.plan = target_only_plan
-        try:
-            moe_offload.repack(str(source), str(staging))
-        finally:
-            moe_offload.plan = upstream_plan
-        index = json.loads((staging / "offload_index.json").read_text())
-        if not index.get("layers") or not index.get("num_experts"):
-            raise ValueError("Incomplete SSD expert index")
-        for layer in index["layers"]:
-            if not (staging / "experts" / f"layer_{layer:04d}.safetensors").is_file():
-                raise ValueError(f"Missing SSD expert layer {layer}")
-        resident = sorted(staging.glob("resident-*.safetensors"))
-        if not resident:
-            raise ValueError("Missing resident weights")
-        (staging / ".minimlx-ssd-manifest.json").write_text(json.dumps({
-            "version": 1,
-            "resident": [p.name for p in resident],
-            "source_index_bytes": (source / "model.safetensors.index.json").stat().st_size,
-        }))
-        os.rename(staging, destination)
-    finally:
-        if staging.exists():
-            shutil.rmtree(staging)
-    print(f"SSD copy ready: {destination}", flush=True)
-    return destination
+    return prepare_qwen35_ssd_checkpoint(source)
 
 
 if __name__ == "__main__":

@@ -58,6 +58,10 @@ def _build_kernel(
         inv_scale = key_dim ** -0.5
         q_rescale = inv_scale ** 2
         k_rescale = inv_scale
+        # Match mlx-lm.layers.recurrent.normalize_qk: its eps argument is
+        # defined for L2 normalization (added to sum(x*x)), while rms_norm
+        # adds epsilon to mean(x*x). Convert it by Dk^-1.
+        rms_eps = 1.0e-6 / key_dim
         norm_setup = f"""
         float q_sq_partial = 0.0f;
         float k_sq_partial = 0.0f;
@@ -68,8 +72,8 @@ def _build_kernel(
             q_sq_partial += q_value * q_value;
             k_sq_partial += k_value * k_value;
         }}
-        float q_scale = metal::precise::rsqrt(simd_sum(q_sq_partial) / float(DK) + 1.0e-6f);
-        float k_scale = metal::precise::rsqrt(simd_sum(k_sq_partial) / float(DK) + 1.0e-6f);
+        float q_scale = metal::precise::rsqrt(simd_sum(q_sq_partial) / float(DK) + {rms_eps:.17g}f);
+        float k_scale = metal::precise::rsqrt(simd_sum(k_sq_partial) / float(DK) + {rms_eps:.17g}f);
         InT q_rescale_weight = InT({q_rescale:.17g}f);
         InT k_rescale_weight = InT({k_rescale:.17g}f);
         """
@@ -182,8 +186,9 @@ def gated_delta_decode_precomputed_gates_fused_qk_norm(
 ):
     """Diagnostic candidate: fuse Q/K RMSNorm and scaling into recurrence.
 
-    Matches Qwen3.5's operation order: RMSNorm(eps=1e-6), cast to input dtype,
-    then multiply Q by 1/Dk and K by 1/sqrt(Dk), each rounded to input dtype.
+    Matches mlx-lm.layers.recurrent.normalize_qk: convert the reference L2
+    epsilon to RMS epsilon (eps / Dk), cast normalized Q/K to input dtype,
+    then multiply Q by 1/Dk and K by 1/sqrt(Dk), rounded to input dtype.
     """
     result = _gated_delta_decode_precomputed_gates(
         q, k, v, g, beta, state, normalize_qk=True
@@ -207,6 +212,7 @@ def gated_delta_qk_rms_norm(q, k):
     inv_scale = key_dim ** -0.5
     q_rescale = inv_scale ** 2
     k_rescale = inv_scale
+    rms_eps = 1.0e-6 / key_dim
     source = f"""
         constexpr int DK = {key_dim};
         constexpr int N_PER_T = DK / 32;
@@ -228,8 +234,8 @@ def gated_delta_qk_rms_norm(q, k):
             q_sq_partial += qv * qv;
             k_sq_partial += kv * kv;
         }}
-        float q_rms = metal::precise::rsqrt(simd_sum(q_sq_partial) / float(DK) + 1.0e-6f);
-        float k_rms = metal::precise::rsqrt(simd_sum(k_sq_partial) / float(DK) + 1.0e-6f);
+        float q_rms = metal::precise::rsqrt(simd_sum(q_sq_partial) / float(DK) + {rms_eps:.17g}f);
+        float k_rms = metal::precise::rsqrt(simd_sum(k_sq_partial) / float(DK) + {rms_eps:.17g}f);
         InT q_rescale_weight = InT({q_rescale:.17g}f);
         InT k_rescale_weight = InT({k_rescale:.17g}f);
         for (int i = 0; i < N_PER_T; ++i) {{
@@ -411,67 +417,108 @@ def gated_delta_decode_fused_gates(
     )
 
 
-def install_gdn_decode_custom_recurrence() -> bool:
-    """Install opt-in GDN recurrence candidates, preserving upstream gate math."""
+def _qwen35_gdn_layers(model):
+    """Yield loaded Qwen3.5 GDN layers without importing a model provider."""
+    roots = [model]
+    for name in ("model", "language_model", "text_model"):
+        value = getattr(model, name, None)
+        if value is not None:
+            roots.append(value)
+            nested = getattr(value, "model", None)
+            if nested is not None:
+                roots.append(nested)
+    seen: set[int] = set()
+    for root in roots:
+        layers = getattr(root, "layers", ())
+        for decoder_layer in layers:
+            layer = getattr(decoder_layer, "linear_attn", None)
+            if layer is not None and id(layer) not in seen:
+                seen.add(id(layer))
+                yield layer
+
+
+def install_gdn_decode_custom_recurrence(model=None) -> bool:
+    """Install opt-in GDN recurrence candidates on the loaded model's helpers."""
     fused_qk_norm = os.environ.get("MINIMLX_GDN_DECODE_FUSED_QK_NORM") == "1"
     if (
         os.environ.get("MINIMLX_GDN_DECODE_CUSTOM_RECURRENCE") != "1"
         and not fused_qk_norm
     ):
         return False
+    if model is None:
+        return False
 
-    import importlib
+    import inspect
+    import sys
+    from types import ModuleType
 
-    modules = []
+    layers = list(_qwen35_gdn_layers(model))
     installed = False
-    for module_name, alias_names in (
-        ("mlx_vlm.models.qwen3_5.gated_delta", ("language",)),
-        ("mlx_lm.models.gated_delta", ("qwen3_5",)),
-    ):
-        try:
-            module = importlib.import_module(module_name)
-        except (ImportError, ModuleNotFoundError):
+    qk_norm_installed = any(
+        getattr(type(layer), "_minimlx_fused_qk_norm_installed", False)
+        for layer in layers
+    )
+    targets: dict[int, tuple[Any, ModuleType, list[ModuleType], bool]] = {}
+    for layer in layers:
+        layer_module = sys.modules.get(type(layer).__module__)
+        update = getattr(layer_module, "gated_delta_update", None)
+        if not callable(update):
             continue
+        original = getattr(
+            update, "_minimlx_gdn_decode_custom_recurrence_original", update
+        )
+        owner_module = sys.modules.get(getattr(original, "__module__", ""))
+        if owner_module is None:
+            continue
+        if getattr(owner_module, "_minimlx_gdn_decode_custom_recurrence_installed", False):
+            installed = True
+            continue
+        entry = targets.get(id(original))
+        if entry is None:
+            try:
+                supports_cache = "cache" in inspect.signature(original).parameters
+            except (TypeError, ValueError):
+                continue
+            entry = (original, owner_module, [], supports_cache)
+            targets[id(original)] = entry
+        aliases = entry[2]
+        if layer_module is not owner_module and layer_module not in aliases:
+            aliases.append(layer_module)
+
+    for original, module, alias_modules, supports_cache in targets.values():
         if getattr(module, "_minimlx_gdn_decode_custom_recurrence_installed", False):
             installed = True
             continue
-        modules.append((module, alias_names))
 
-    for module, alias_names in modules:
-        original = module.gated_delta_update
-        supports_cache = module.__name__.startswith("mlx_vlm.")
-
-        language_module = None
-        original_normalize_qk = None
         if fused_qk_norm and supports_cache:
-            try:
-                language_module = importlib.import_module(
-                    "mlx_vlm.models.qwen3_5.language"
-                )
-                norm_class = language_module.Qwen3_5GatedDeltaNet
-                if not getattr(norm_class, "_minimlx_fused_qk_norm_installed", False):
-                    original_normalize_qk = norm_class._normalize_qk
+            for layer in layers:
+                if sys.modules.get(type(layer).__module__) not in alias_modules:
+                    continue
+                norm_class = type(layer)
+                if not hasattr(norm_class, "_normalize_qk"):
+                    continue
+                if getattr(norm_class, "_minimlx_fused_qk_norm_installed", False):
+                    qk_norm_installed = True
+                    continue
+                original_normalize_qk = norm_class._normalize_qk
 
-                    def bypass_decode_qk_norm(self, q, k, *, _original=original_normalize_qk):
-                        if (
-                            not self.training
-                            and q.ndim == 4
-                            and q.shape[1] == 1
-                            and q.shape[-1] % 32 == 0
-                            and q.dtype == k.dtype
-                        ):
-                            return q, k
-                        return _original(self, q, k)
+                def bypass_decode_qk_norm(
+                    self, q, k, *, _original=original_normalize_qk
+                ):
+                    if (
+                        not self.training
+                        and q.ndim == 4
+                        and q.shape[1] == 1
+                        and q.shape[-1] % 32 == 0
+                        and q.dtype == k.dtype
+                    ):
+                        return q, k
+                    return _original(self, q, k)
 
-                    norm_class._normalize_qk = bypass_decode_qk_norm
-                    norm_class._minimlx_fused_qk_norm_installed = True
-                    norm_class._minimlx_fused_qk_norm_original = original_normalize_qk
-            except (ImportError, AttributeError):
-                language_module = None
-            if language_module is None:
-                raise RuntimeError(
-                    "Qwen3.5 mlx-vlm layer hooks are required for fused Q/K norm"
-                )
+                norm_class._normalize_qk = bypass_decode_qk_norm
+                norm_class._minimlx_fused_qk_norm_installed = True
+                norm_class._minimlx_fused_qk_norm_original = original_normalize_qk
+                qk_norm_installed = True
 
         def patched(
             q, k, v, a, b, A_log, dt_bias, state=None, mask=None,
@@ -492,13 +539,19 @@ def install_gdn_decode_custom_recurrence() -> bool:
                     return q_value, k_value
                 inv_scale = k_value.shape[-1] ** -0.5
                 return (
-                    (inv_scale**2) * mx.fast.rms_norm(q_value, None, 1e-6),
-                    inv_scale * mx.fast.rms_norm(k_value, None, 1e-6),
+                    (inv_scale**2)
+                    * mx.fast.rms_norm(
+                        q_value, None, 1e-6 * inv_scale**2
+                    ),
+                    inv_scale
+                    * mx.fast.rms_norm(
+                        k_value, None, 1e-6 * inv_scale**2
+                    ),
                 )
 
             if cache is not None:
                 if not _supports_cache:
-                    raise TypeError("mlx-lm GDN does not expose recurrent cache arguments")
+                    raise TypeError("GDN recurrence does not expose recurrent cache arguments")
                 return _original(
                     q, k, v, a, b, A_log, dt_bias, state, mask,
                     use_kernel=use_kernel,
@@ -528,25 +581,26 @@ def install_gdn_decode_custom_recurrence() -> bool:
             q, k = normalize_for_fallback(q, k)
             if raw_qk:
                 _qk_norm_fallback_count += 1
-            return _original(
-                q, k, v, a, b, A_log, dt_bias, state, mask,
-                use_kernel=use_kernel,
-                **({"state_steps": state_steps} if state_steps is not None else {}),
-            )
+            kwargs = {"use_kernel": use_kernel}
+            if state_steps is not None:
+                kwargs["state_steps"] = state_steps
+            return _original(q, k, v, a, b, A_log, dt_bias, state, mask, **kwargs)
 
+        patched._minimlx_gdn_decode_custom_recurrence_original = original
         module.gated_delta_update = patched
         module._minimlx_gdn_decode_custom_recurrence_installed = True
         module._minimlx_gdn_decode_custom_recurrence_original = original
-        for alias_name in alias_names:
-            try:
-                alias_module = importlib.import_module(f"{module.__package__}.{alias_name}")
-            except (ImportError, ModuleNotFoundError):
-                continue
+        for alias_module in alias_modules:
             if getattr(alias_module, "gated_delta_update", None) is original:
                 alias_module.gated_delta_update = patched
         installed = True
-    return installed
 
+    if fused_qk_norm and not qk_norm_installed:
+        raise RuntimeError(
+            "Fused GDN Q/K norm requires a loaded layer whose forward normalizes "
+            "Q/K inside the layer and whose recurrence accepts a cache."
+        )
+    return installed or qk_norm_installed
 
 def gdn_decode_custom_recurrence_stats() -> tuple[int, int]:
     return _route_count, _fallback_count

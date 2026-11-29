@@ -64,7 +64,7 @@ def _position_image() -> Image.Image:
     image = Image.new("RGB", (900, 420), "white")
     draw = ImageDraw.Draw(image)
     draw.polygon(((160, 310), (250, 100), (340, 310)), fill="#22a447")
-    draw.ellipse((420, 115, 600, 295), fill="#e53935")
+    draw.ellipse((420, 115, 600, 295), fill="#ff0000")
     draw.rectangle((660, 115, 840, 295), fill="#1769d2")
     return image
 

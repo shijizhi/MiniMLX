@@ -4,44 +4,30 @@ from __future__ import annotations
 
 import os
 
-import mlx.core as mx
-import mlx.nn as nn
+def _qwen35_mlp_types(model):
+    """Find the concrete MLP type from this loaded model instance.
 
-
-def _qwen35_mlp_types():
-    """Return the MLP classes used by the loaded Qwen3.5 implementation.
-
-    Qwen3.5 is not Qwen3-Next: mlx-lm defines its decoder MLP as
-    ``mlx_lm.models.qwen3_5.MLP``.  Keeping this lookup in one place avoids
-    installing a patch on an unrelated architecture class.
+    MLX-LM and compatibility providers may define separate Python classes
+    with the same projection contract. The optimization should patch the
+    class actually present in the model, rather than import provider-private
+    module paths or patch every installed implementation.
     """
-    types = []
-    try:
-        from mlx_lm.models import qwen3_5
-
-        types.append(qwen3_5.MLP)
-    except (ImportError, AttributeError):
-        pass
-    # The MTP target is loaded by mlx-vlm, whose Qwen3.5 decoder uses a
-    # separate class with the same gate/up/down contract. OMLX patches both
-    # implementations; include the VLM class so MiniMLX's opt-in Q4 MLP path
-    # is available to the MTP target as well.
-    try:
-        from mlx_vlm.models.qwen3_5.language import Qwen3_5MLP
-
-        if Qwen3_5MLP not in types:
-            types.append(Qwen3_5MLP)
-    except (ImportError, AttributeError):
-        pass
-    # Compatibility with older mlx-lm model layouts.
-    try:
-        from mlx_lm.models import qwen3_next
-
-        if qwen3_next.Qwen3NextMLP not in types:
-            types.append(qwen3_next.Qwen3NextMLP)
-    except (ImportError, AttributeError):
-        pass
-    return types
+    language_model = getattr(model, "language_model", model)
+    inner = getattr(language_model, "model", None)
+    layers = getattr(inner, "layers", None)
+    if layers is None:
+        return []
+    result = []
+    for layer in layers:
+        mlp = getattr(layer, "mlp", None)
+        if mlp is None:
+            continue
+        mlp_type = type(mlp)
+        if all(callable(getattr(mlp_type, name, None)) for name in ("__call__",)) and all(
+            hasattr(mlp, name) for name in ("gate_proj", "up_proj", "down_proj")
+        ) and mlp_type not in result:
+            result.append(mlp_type)
+    return result
 
 
 def install_q4_mlp_prefill_fusion(model, min_tokens: int = 2048) -> bool:
@@ -53,6 +39,8 @@ def install_q4_mlp_prefill_fusion(model, min_tokens: int = 2048) -> bool:
     """
     if os.environ.get("MINIMLX_DISABLE_Q4_MLP_FUSION") == "1":
         return False
+    import mlx.core as mx
+    import mlx.nn as nn
 
     layers = getattr(getattr(model, "language_model", None), "model", None)
     layers = getattr(layers, "layers", None)
@@ -91,7 +79,7 @@ def install_q4_mlp_prefill_fusion(model, min_tokens: int = 2048) -> bool:
     if installed == 0:
         return False
 
-    for mlp_type in _qwen35_mlp_types():
+    for mlp_type in _qwen35_mlp_types(model):
         if getattr(mlp_type, "_minimlx_q4_fusion_installed", False):
             continue
         stock_call = mlp_type.__call__
@@ -133,6 +121,8 @@ def install_q4_mlp_prefill_dense(model, min_tokens: int = 1024) -> bool:
     """
     if os.environ.get("MINIMLX_DISABLE_Q4_PREFILL_DENSE") == "1":
         return False
+    import mlx.core as mx
+    import mlx.nn as nn
 
     layers = getattr(getattr(model, "language_model", None), "model", None)
     layers = getattr(layers, "layers", None)
@@ -182,7 +172,7 @@ def install_q4_mlp_prefill_dense(model, min_tokens: int = 1024) -> bool:
         return False
     mx.eval(*cached)
 
-    for mlp_type in _qwen35_mlp_types():
+    for mlp_type in _qwen35_mlp_types(model):
         if getattr(mlp_type, "_minimlx_prefill_dense_installed", False):
             continue
         stock_call = mlp_type.__call__

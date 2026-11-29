@@ -2,10 +2,23 @@
 
 ## Historical boundary and current status
 
-The initial investigation found the gaps listed below. The isolated MTP backend
-has since been implemented and passed the correctness gates documented near the
-end of this file; the remaining limitations are opt-in status and broader
-benchmark coverage, not missing proposal/verification/rollback functionality.
+The implementation described in the historical notes below has since been
+replaced. Current Qwen3.5 MTP uses the MLX-LM target/cache and MiniMLX-owned
+drafter, verifier loop, and cache transaction in
+`python/minimlx_runtime/adapters/qwen35_mtp.py`,
+`qwen35_mtp_target.py`, and `mtp_draft_base.py`; it does not use an MLX-VLM
+target or helper at runtime. On 2026-11-28, an MLX-format Qwen3.5-9B target and
+matching 4-bit MTP draft produced token-identical greedy output, but measured
+slower than ordinary decoding on one code prompt. The migration plan records
+the full conditions and pending comparison gates in
+[`MLX_VLM_Reduction_Plan.md`](MLX_VLM_Reduction_Plan.md).
+
+Everything below this status note is an **historical investigation snapshot**
+from the initial 0.8B/4B implementation stage. Its statements about the
+current source, MLX-LM 0.31.3 cache limitations, and selecting an MLX-VLM MTP
+backend are not descriptions of the current architecture or instructions for
+new work. They are retained as provenance for why the MiniMLX-owned adapter
+and transaction were built.
 
 - `Qwen35Adapter.generate()` uses a greedy single-token decode loop. It has no MTP proposal, target verification, accepted-token accounting, or speculative cache rollback path.
 - The local `Qwen3.5-0.8B-MLX-4bit/config.json` declares `text_config.mtp_num_hidden_layers = 1` and `mtp_use_dedicated_embeddings = false`.

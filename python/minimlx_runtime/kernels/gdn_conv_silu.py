@@ -1,7 +1,7 @@
-"""Opt-in single-token GDN depthwise-convolution + SiLU fusion.
+"""Opt-in single-token Qwen GDN depthwise-convolution + SiLU fusion.
 
-The Metal kernel is shared by mlx-lm and mlx-vlm Qwen GDN layers. Cache
-ownership and the rest of each backend's forward pass remain upstream-owned.
+The Metal kernel is shared by compatible Qwen GDN layers. Cache ownership and
+the rest of each forward pass remain with the model implementation.
 """
 
 from __future__ import annotations
@@ -123,7 +123,7 @@ def _eligible(self, inputs, mask):
     )
 
 
-def _make_vlm_call(original, language):
+def _make_mixed_cache_call(original, language):
     def patched(self, inputs, mask=None, cache=None):
         global _route_count, _fallback_count
         if not _eligible(self, inputs, mask):
@@ -187,7 +187,7 @@ def _make_vlm_call(original, language):
     return patched
 
 
-def _make_lm_call(original, gated_delta):
+def _make_lm_call(original, gated_delta_update):
     def patched(self, inputs, mask=None, cache=None):
         global _route_count, _fallback_count
         if not _eligible(self, inputs, mask):
@@ -242,7 +242,7 @@ def _make_lm_call(original, gated_delta):
         q = (inv_scale**2) * mx.fast.rms_norm(q, None, 1e-6)
         k = inv_scale * mx.fast.rms_norm(k, None, 1e-6)
         state = cache[1] if cache is not None else None
-        out, state = gated_delta.gated_delta_update(
+        out, state = gated_delta_update(
             q, k, v, a, b, self.A_log, self.dt_bias,
             state, mask, use_kernel=True,
         )
@@ -267,7 +267,7 @@ def _walk_objects(root):
             values = list(vars(value).values())
         except TypeError:
             values = []
-        # Some mlx-vlm wrappers use slots instead of __dict__. Read only
+        # Some model wrappers use slots instead of __dict__. Read only
         # declared slots; scanning dir(value) can trigger expensive MLX
         # properties during model loading.
         slot_names = []
@@ -285,7 +285,7 @@ def _walk_objects(root):
                 continue
             if child is not value:
                 values.append(child)
-        # Known MLX-VLM wrapper fields; avoid dir() because many MLX objects
+        # Known model wrapper fields; avoid dir() because many MLX objects
         # expose expensive computed properties there.
         for name in (
             "model", "language_model", "text_model", "transformer",
@@ -316,11 +316,11 @@ def _walk_objects(root):
             pending.extend(value)
             continue
         if not isinstance(value, nn.Module):
-            # mlx-vlm may return a lightweight wrapper around the actual
+            # A provider may return a lightweight wrapper around the actual
             # nn.Module tree. Continue through ordinary Python containers so
             # the structural GDN matcher can reach the language layers.
             pending.extend(children(value))
-            # Some vendored MLX model classes can cross module boundaries and
+            # Some vendored model classes can cross module boundaries and
             # fail an isinstance check even though they expose the same GDN
             # interface. Let the installer inspect those named layers too.
             if (
@@ -336,7 +336,7 @@ def _walk_objects(root):
         pending.extend(children(value))
 
 
-def _source_contract_matches(cls, backend: str) -> bool:
+def _source_contract_matches(cls, contract: str) -> bool:
     try:
         parameters = tuple(inspect.signature(cls.__call__).parameters)
         source = inspect.getsource(cls.__call__)
@@ -344,7 +344,7 @@ def _source_contract_matches(cls, backend: str) -> bool:
         return False
     if parameters[:4] != ("self", "inputs", "mask", "cache"):
         return False
-    if backend == "mlx-vlm":
+    if contract == "mixed-cache":
         markers = (
             "conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)",
             "cache.update_window(",
@@ -362,19 +362,6 @@ def _source_contract_matches(cls, backend: str) -> bool:
             "cache.advance(S)",
         )
     return all(marker in source for marker in markers)
-
-
-def _structural_qwen_gdn_match(layer) -> bool:
-    """Recognize vendored/aliased Qwen GDN classes across MLX loaders."""
-    cls = type(layer)
-    return cls.__name__.endswith("GatedDeltaNet") and all(
-        hasattr(layer, name)
-        for name in (
-            "conv1d", "conv_kernel_size", "conv_dim", "key_dim", "value_dim",
-            "head_k_dim", "head_v_dim", "num_k_heads", "num_v_heads",
-            "in_proj_qkv", "in_proj_z", "norm", "out_proj",
-        )
-    )
 
 
 def _qwen_gdn_layers(model):
@@ -396,19 +383,7 @@ def install_gdn_decode_conv_silu(model) -> int:
     if mx.default_device() != mx.gpu or not mx.metal.is_available():
         return 0
 
-    try:
-        import importlib
-
-        vlm_language = importlib.import_module("mlx_vlm.models.qwen3_5.language")
-    except (ImportError, ModuleNotFoundError):
-        vlm_language = None
-    try:
-        import importlib
-
-        lm_qwen = importlib.import_module("mlx_lm.models.qwen3_5")
-        lm_gdn = importlib.import_module("mlx_lm.models.gated_delta")
-    except (ImportError, ModuleNotFoundError):
-        lm_qwen = lm_gdn = None
+    import importlib
 
     count = 0
     walked = 0
@@ -444,40 +419,37 @@ def install_gdn_decode_conv_silu(model) -> int:
         if not all(hasattr(layer, name) for name in required):
             continue
 
-        structural_match = _structural_qwen_gdn_match(layer)
-        module_name = cls.__module__
-        is_vlm_class = (
-            vlm_language is not None
-            and (
-                module_name.startswith("mlx_vlm.models.qwen3_5")
-                or (structural_match and "mlx_vlm" in module_name)
-            )
-        )
-        is_lm_class = (
-            lm_qwen is not None
-            and (
-                module_name == lm_qwen.__name__
-                or (structural_match and "mlx_lm" in module_name)
-            )
-        )
-
-        if is_vlm_class:
-            if not (
-                _source_contract_matches(cls, "mlx-vlm")
-                or structural_match
+        # The model loader has already imported the class's defining module.
+        # Inspect that live module and the forward source contract instead of
+        # importing provider packages or assuming one fixed module path.
+        if _source_contract_matches(cls, "mixed-cache"):
+            try:
+                backend_module = importlib.import_module(cls.__module__)
+            except (ImportError, ModuleNotFoundError):
+                continue
+            if not all(
+                hasattr(backend_module, name)
+                for name in (
+                    "gated_delta_update",
+                    "_qwen3_5_advance_left_padding_info",
+                    "_qwen3_5_advance_lengths_info",
+                )
             ):
                 continue
-            original = cls.__call__
-            patched_call = _make_vlm_call(original, vlm_language)
-        elif is_lm_class:
-            if not (
-                _source_contract_matches(cls, "mlx-lm")
-                or structural_match
-            ):
+            patched_call = _make_mixed_cache_call(cls.__call__, backend_module)
+        elif _source_contract_matches(cls, "mlx-lm"):
+            try:
+                backend_module = importlib.import_module(cls.__module__)
+            except (ImportError, ModuleNotFoundError):
                 continue
-            original = cls.__call__
-            patched_call = _make_lm_call(original, lm_gdn)
+            gated_delta_update = getattr(
+                backend_module, "gated_delta_update", None
+            )
+            if gated_delta_update is None:
+                continue
+            patched_call = _make_lm_call(cls.__call__, gated_delta_update)
         else:
+            # Unknown forward contracts stay on their upstream implementation.
             continue
 
         patched_cls = type(

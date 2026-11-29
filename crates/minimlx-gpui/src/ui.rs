@@ -188,7 +188,6 @@ fn tr(language: &str, source: &str) -> String {
         "Trust remote code" => "信任远程代码",
         "Lightning MTP" => "Lightning MTP",
         "DFlash" => "DFlash",
-        "VLM MTP" => "VLM MTP",
         "Speculative decoding" => "推测解码",
         "Draft model" => "草稿模型",
         "Off · use standard decoding" => "关闭 · 使用标准解码",

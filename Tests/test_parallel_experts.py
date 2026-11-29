@@ -13,41 +13,42 @@ class ParallelReadTests(unittest.TestCase):
         import numpy as np
         calls = []
         class OffloadedSwitchGLU:
+            layer_id = 0
+
             def _proj(self, x, weight, scales, biases, quant):
                 calls.append(x.shape[0])
                 return x
         switch = OffloadedSwitchGLU()
         model = types.SimpleNamespace(moe_offload_store=object(), named_modules=lambda: [("layer", switch)])
-        fake = types.ModuleType("mlx_vlm.models.switch_layers")
-        fake.OffloadedSwitchGLU = OffloadedSwitchGLU
         mx = types.ModuleType("mlx.core")
         mx.concatenate = np.concatenate
         mlx = types.ModuleType("mlx")
         mlx.core = mx
-        with patch.dict(sys.modules, {"mlx_vlm.models.switch_layers": fake, "mlx": mlx, "mlx.core": mx}):
+        with patch.dict("sys.modules", {"mlx": mlx, "mlx.core": mx}):
             controller = install_parallel_expert_reads(model, exact_rows=True)
             try:
                 switch._proj(np.ones((3, 2)), None, None, None, None)
                 self.assertEqual(calls, [1, 1, 1])
             finally:
                 controller.close()
+        self.assertIs(type(switch), OffloadedSwitchGLU)
 
     def test_exact_expert_projection_splits_rows_only_in_verify_scope(self):
         import numpy as np
         calls = []
         class OffloadedSwitchGLU:
+            layer_id = 0
+
             def _proj(self, x, weight, scales, biases, quant):
                 calls.append(x.shape[0])
                 return x * 2
         switch = OffloadedSwitchGLU()
         model = types.SimpleNamespace(moe_offload_store=object(), named_modules=lambda: [("layer", switch)])
-        fake = types.ModuleType("mlx_vlm.models.switch_layers")
-        fake.OffloadedSwitchGLU = OffloadedSwitchGLU
         mx = types.ModuleType("mlx.core")
         mx.concatenate = np.concatenate
         mlx = types.ModuleType("mlx")
         mlx.core = mx
-        with patch.dict(sys.modules, {"mlx_vlm.models.switch_layers": fake, "mlx": mlx, "mlx.core": mx}):
+        with patch.dict("sys.modules", {"mlx": mlx, "mlx.core": mx}):
             controller = install_parallel_expert_reads(model)
             try:
                 x = np.array([[1, 2], [3, 4], [5, 6]])

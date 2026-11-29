@@ -1,6 +1,29 @@
-from .deepseek41 import DeepSeek41Adapter
-from .qwen35 import Qwen35Adapter
-from .mlx_lm_standard import StandardTextAdapter
-from .mlx_vlm import MLXVLMAdapter
+"""Model adapters, imported only when a runtime provider requests them."""
 
-__all__ = ["DeepSeek41Adapter", "MLXVLMAdapter", "Qwen35Adapter", "StandardTextAdapter"]
+from __future__ import annotations
+
+from importlib import import_module
+from typing import Any
+
+
+_EXPORTS = {
+    "DeepSeek41MLXLmAdapter": ".deepseek41_mlx_lm",
+    "Gemma4UnifiedAdapter": ".gemma4_unified",
+    "MLXLMVisionAdapter": ".mlx_lm_vision",
+    "Qwen25VLAdapter": ".qwen25_vl",
+    "Qwen35Adapter": ".qwen35",
+    "Qwen4VLAdapter": ".qwen4_vl",
+    "StandardTextAdapter": ".mlx_lm_standard",
+}
+
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = import_module(module_name, __name__)
+    adapter = getattr(module, name)
+    globals()[name] = adapter
+    return adapter

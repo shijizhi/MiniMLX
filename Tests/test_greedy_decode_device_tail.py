@@ -1,5 +1,5 @@
 import unittest
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 # Import the adapter with a tiny fake MLX module. These tests exercise a pure
@@ -8,7 +8,7 @@ _mlx = ModuleType("mlx")
 _mlx_core = ModuleType("mlx.core")
 _mlx.core = _mlx_core
 with patch.dict("sys.modules", {"mlx": _mlx, "mlx.core": _mlx_core}):
-    from minimlx_runtime.adapters.qwen35 import Qwen35Adapter
+    from minimlx_runtime.adapters.qwen35_overlay import Qwen35PerformanceOverlay
 
 
 class FakeArray:
@@ -62,7 +62,7 @@ class FakeMx:
 
 class GreedyDecodeDeviceTailTests(unittest.TestCase):
     def test_tail_preserves_token_arrays_and_collects_once(self):
-        adapter = Qwen35Adapter()
+        adapter = Qwen35PerformanceOverlay(SimpleNamespace())
         model = FakeModel()
         adapter.model = model
         sampled = FakeArray([4])
@@ -77,7 +77,7 @@ class GreedyDecodeDeviceTailTests(unittest.TestCase):
         self.assertEqual(sampled.values, [4])
 
     def test_zero_token_tail_does_no_work(self):
-        adapter = Qwen35Adapter()
+        adapter = Qwen35PerformanceOverlay(SimpleNamespace())
         model = FakeModel()
         adapter.model = model
 

@@ -25,6 +25,84 @@ MiniMLX includes or distributes the following third-party materials:
    moe_expert_offload.py is adapted to omit oMLX's optional native staging
    and scheduler dependencies.
 
+4. MTP draft implementation
+
+   python/minimlx_runtime/mtp_draft_base.py and
+   python/minimlx_runtime/qwen35_mtp_drafter.py adapt the MTP draft session
+   and Qwen3.5 MTP architecture from mlx-vlm:
+   https://github.com/Blaizzy/mlx-vlm
+   Copyright © 2025 Prince Canuma. It is licensed under the MIT License;
+   the applicable notice and permission terms are included in
+   licenses/MLX-VLM-MIT.txt.
+
+5. Qwen3.5 vision implementation
+
+   python/minimlx_runtime/qwen35_vision.py adapts the Qwen3-VL vision tower
+   structure from mlx-vlm:
+   https://github.com/Blaizzy/mlx-vlm
+   Copyright © 2025 Prince Canuma. It is licensed under the MIT License;
+   the applicable notice and permission terms are included in
+   licenses/MLX-VLM-MIT.txt.
+
+6. Qwen3-VL video preprocessing contract
+
+   python/minimlx_runtime/adapters/qwen35_video_processor.py follows the
+   public resize geometry, temporal grouping, and patch layout contract of
+   Transformers' Qwen3VLVideoProcessor:
+   https://github.com/huggingface/transformers
+   Transformers is licensed under the Apache License 2.0. MiniMLX's
+   implementation is an independent NumPy/PIL implementation and does not
+   import the upstream Torch video processor.
+
+7. Qwen2.5-VL vision implementation
+
+   python/minimlx_runtime/qwen25_vision.py adapts the Qwen2.5-VL vision tower
+   structure and windowed-attention flow from mlx-vlm:
+   https://github.com/Blaizzy/mlx-vlm
+   Copyright © 2025 Prince Canuma. It is licensed under the MIT License;
+   the applicable notice and permission terms are included in
+   licenses/MLX-VLM-MIT.txt.
+
+8. Gemma4 Unified vision and video input
+
+   python/minimlx_runtime/adapters/gemma4_unified.py adapts the Gemma4 Unified
+   image/video patch layout and embedding flow from mlx-vlm:
+   https://github.com/Blaizzy/mlx-vlm
+   Copyright © 2025 Prince Canuma. It is licensed under the MIT License;
+   the applicable notice and permission terms are included in
+   licenses/MLX-VLM-MIT.txt.
+
+9. DeepSeek V4.1 image preprocessing contract
+
+   python/minimlx_runtime/deepseek41_processor.py adapts the DeepSeek V4 image
+   resize, patch layout, image sentinel expansion, and permutation contract
+   from mlx-vlm:
+   https://github.com/Blaizzy/mlx-vlm
+   Copyright © 2025 Prince Canuma. It is licensed under the MIT License;
+   the applicable notice and permission terms are included in
+   licenses/MLX-VLM-MIT.txt.
+
+10. DeepSeek V4 vision encoder
+
+   python/minimlx_runtime/deepseek41_vision.py adapts the DeepSeek V4 vision
+   tower and aligner structure from mlx-vlm:
+   https://github.com/Blaizzy/mlx-vlm
+   Copyright © 2025 Prince Canuma. It is licensed under the MIT License;
+   the applicable notice and permission terms are included in
+   licenses/MLX-VLM-MIT.txt.
+
+11. Qwen4 quantized projection compatibility
+
+   python/minimlx_runtime/qwen4_quantized_projection.py adapts the
+   singleton_quantized_linear operation, and
+   python/minimlx_runtime/qwen4_affine_verifier.py adapts the affine 4-bit
+   token-tiled Metal verifier arithmetic, from mlx-vlm's
+   mlx_vlm.models.quantized_verifier module:
+   https://github.com/Blaizzy/mlx-vlm
+   Copyright © 2025 Prince Canuma. It is licensed under the MIT License;
+   the applicable notice and permission terms are included in
+   licenses/MLX-VLM-MIT.txt.
+
 Additional transitive dependencies are governed by the licenses recorded in
 their respective package metadata and lockfiles. Redistributors must retain
 the applicable license and attribution notices.

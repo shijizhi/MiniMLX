@@ -7,7 +7,10 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable, Protocol
 
-from .model_catalog import STANDARD_MLX_LM_TEXT_FAMILIES
+from .model_catalog import (
+    STANDARD_MLX_LM_TEXT_FAMILIES,
+    installed_mlx_lm_text_families,
+)
 from .types import (
     Acceleration,
     AccelerationArtifactRequirement,
@@ -60,9 +63,11 @@ class AdapterRegistration:
     input_modalities: frozenset[Modality] = frozenset()
     output_modalities: frozenset[Modality] = frozenset()
     families: tuple[str, ...] = ()
+    architecture_suffixes: tuple[str, ...] = ()
     compatible_family_adapters: tuple[str, ...] = ()
     required_model_versions: tuple[str, ...] = ()
     excluded_model_versions: tuple[str, ...] = ()
+    excluded_families: tuple[str, ...] = ()
     backend: str | None = None
     component_kind: ComponentKind | None = None
     required_components: frozenset[ComponentKind] = frozenset()
@@ -114,7 +119,10 @@ class AdapterRegistration:
             return ()
         if self.tasks and request.task not in self.tasks:
             return ()
-        model_facts = f"{descriptor.model_type} {descriptor.architecture}".lower()
+        model_facts = (
+            f"{descriptor.model_type} {descriptor.architecture} "
+            f"{descriptor.metadata.get('processor_type', '')}"
+        ).lower()
         identity = str(
             descriptor.metadata.get("repository_id")
             or Path(descriptor.model_dir).name
@@ -131,6 +139,12 @@ class AdapterRegistration:
         ):
             return ()
         if self.families and not any(token.lower() in model_facts for token in self.families):
+            return ()
+        if any(token.lower() in model_facts for token in self.excluded_families):
+            return ()
+        if self.architecture_suffixes and not descriptor.architecture.lower().endswith(
+            tuple(suffix.lower() for suffix in self.architecture_suffixes)
+        ):
             return ()
         if self.input_modalities and not {
             part.modality for message in request.messages for part in message.content
@@ -224,6 +238,64 @@ class CapabilityResolver:
             ):
                 return False
         return True
+
+    def _unmet_requirement_count(
+        self,
+        registrations: tuple[AdapterRegistration, ...],
+        descriptor: ModelDescriptor,
+        request: InferenceRequest,
+        environment: RuntimeEnvironment,
+    ) -> int:
+        """Rank fallback diagnostics by the smallest set of missing gates."""
+        dependencies = {
+            dependency
+            for registration in registrations
+            for dependency in registration.required_dependencies
+        }
+        features = {
+            feature
+            for registration in registrations
+            for feature in registration.required_features
+        }
+        versions = {
+            (package, expected)
+            for registration in registrations
+            for package, expected in registration.required_backend_versions
+        }
+        missing = {
+            ("dependency", item)
+            for item in dependencies - environment.backends
+        }
+        missing.update(
+            ("feature", item) for item in features - environment.features
+        )
+        missing.update(
+            ("version", f"{package}=={expected}")
+            for package, expected in versions
+            if environment.backend_versions.get(package) != expected
+        )
+        if any(
+            registration.minimum_memory_bytes is not None
+            and (
+                environment.available_memory_bytes is None
+                or environment.available_memory_bytes
+                < registration.minimum_memory_bytes
+            )
+            for registration in registrations
+        ):
+            missing.add(("hardware", "memory"))
+        required_kinds = {
+            kind for registration in registrations for kind in registration.required_components
+        }
+        for kind in required_kinds:
+            if not any(
+                candidate.component_kind is kind
+                and AdapterRole.COMPONENT in candidate.roles
+                and candidate.matches(descriptor, request)
+                for candidate in self.providers.registrations
+            ):
+                missing.add(("component", kind.value))
+        return len(missing)
 
     def _component_adapters_available(
         self,
@@ -379,7 +451,18 @@ class CapabilityResolver:
                 -sum(registration.priority for registration in combination),
                 tuple(registration.name for registration in combination),
             )
-        selected_tuple = min(viable or structural, key=rank)
+        if viable:
+            selected_tuple = min(viable, key=rank)
+        else:
+            selected_tuple = min(
+                structural,
+                key=lambda combination: (
+                    self._unmet_requirement_count(
+                        combination, descriptor, request, environment
+                    ),
+                    *rank(combination),
+                ),
+            )
         selected = dict(zip(role_order, selected_tuple, strict=True))
         optimization_providers = tuple(
             registration.name
@@ -733,7 +816,7 @@ class CapabilityResolver:
         family_provider = selected[AdapterRole.FAMILY].name
         baseline_provider = {
             "qwen35-mlx-lm": "mlx-lm-standard",
-            "qwen35-vlm": "mlx-vlm-generation",
+            "qwen35-minimlx-vision": "qwen35-mlx-lm",
         }.get(family_provider, family_provider)
         plan = ExecutionPlan(
             phase="inference",
@@ -772,13 +855,28 @@ class CapabilityResolver:
 
 def builtin_provider_registry() -> ProviderRegistry:
     """Built-in provider declarations, kept independent of backend imports."""
+    from .mlx_lm_processor_registry import installed_mlx_lm_vision_families
+
+    mlx_lm_vision_families = installed_mlx_lm_vision_families()
+    mlx_lm_text_families = installed_mlx_lm_text_families()
+    generic_mlx_lm_text_families = tuple(
+        family
+        for family in mlx_lm_text_families
+        if family not in STANDARD_MLX_LM_TEXT_FAMILIES
+    )
+    if not generic_mlx_lm_text_families:
+        generic_mlx_lm_text_families = ("__no_additional_mlx_lm_text_family__",)
+    if not mlx_lm_vision_families:
+        # Empty families means an unrestricted matcher in AdapterRegistration.
+        # Use an impossible sentinel so a missing mlx-lm install cannot make
+        # the generic vision route appear to support every model.
+        mlx_lm_vision_families = ("__no_installed_mlx_lm_vision_processor__",)
     registrations = [
             AdapterRegistration(
                 name="qwen35-tokenizer-component",
                 roles=frozenset({AdapterRole.COMPONENT}),
                 component_kind=ComponentKind.TOKENIZER,
                 families=("qwen3_5", "qwen3.5"),
-                excluded_model_versions=("qwen3.8",),
                 priority=100,
             ),
             AdapterRegistration(
@@ -786,7 +884,6 @@ def builtin_provider_registry() -> ProviderRegistry:
                 roles=frozenset({AdapterRole.COMPONENT}),
                 component_kind=ComponentKind.TEXT_WEIGHTS,
                 families=("qwen3_5", "qwen3.5"),
-                excluded_model_versions=("qwen3.8",),
                 priority=100,
             ),
             AdapterRegistration(
@@ -794,7 +891,6 @@ def builtin_provider_registry() -> ProviderRegistry:
                 roles=frozenset({AdapterRole.COMPONENT}),
                 component_kind=ComponentKind.PROCESSOR,
                 families=("qwen3_5", "qwen3.5"),
-                excluded_model_versions=("qwen3.8",),
                 priority=100,
             ),
             AdapterRegistration(
@@ -802,32 +898,23 @@ def builtin_provider_registry() -> ProviderRegistry:
                 roles=frozenset({AdapterRole.COMPONENT}),
                 component_kind=ComponentKind.VISION_ENCODER,
                 families=("qwen3_5", "qwen3.5"),
-                excluded_model_versions=("qwen3.8",),
                 priority=100,
             ),
             AdapterRegistration(
-                name="mlx-vlm-processor-component",
+                name="qwen4-mlx-lm-processor-component",
                 roles=frozenset({AdapterRole.COMPONENT}),
                 component_kind=ComponentKind.PROCESSOR,
-                priority=50,
+                families=("qwen4_exp",),
+                required_dependencies=frozenset({"mlx-lm"}),
+                priority=140,
             ),
             AdapterRegistration(
-                name="mlx-vlm-tokenizer-component",
-                roles=frozenset({AdapterRole.COMPONENT}),
-                component_kind=ComponentKind.TOKENIZER,
-                priority=50,
-            ),
-            AdapterRegistration(
-                name="mlx-vlm-text-weights-component",
-                roles=frozenset({AdapterRole.COMPONENT}),
-                component_kind=ComponentKind.TEXT_WEIGHTS,
-                priority=50,
-            ),
-            AdapterRegistration(
-                name="mlx-vlm-vision-encoder-component",
+                name="qwen4-mlx-lm-vision-encoder-component",
                 roles=frozenset({AdapterRole.COMPONENT}),
                 component_kind=ComponentKind.VISION_ENCODER,
-                priority=50,
+                families=("qwen4_exp",),
+                required_dependencies=frozenset({"mlx-lm"}),
+                priority=140,
             ),
             AdapterRegistration(
                 name="deepseek41-engram-component",
@@ -865,7 +952,6 @@ def builtin_provider_registry() -> ProviderRegistry:
                 # draft identity/compatibility is validated separately from
                 # the acceleration artifact descriptor below.
                 families=("qwen3_5", "qwen3.5"),
-                excluded_model_versions=("qwen3.8",),
                 priority=100,
             ),
             AdapterRegistration(
@@ -876,22 +962,141 @@ def builtin_provider_registry() -> ProviderRegistry:
                 priority=110,
             ),
             AdapterRegistration(
+                name="qwen4-mtp-draft-component",
+                roles=frozenset({AdapterRole.COMPONENT}),
+                component_kind=ComponentKind.DRAFT_WEIGHTS,
+                families=("qwen4_exp",),
+                priority=120,
+            ),
+            AdapterRegistration(
                 name="mlx-lm-tokenizer-component",
                 roles=frozenset({AdapterRole.COMPONENT}),
                 component_kind=ComponentKind.TOKENIZER,
-                families=STANDARD_MLX_LM_TEXT_FAMILIES + ("qwen3_5", "qwen3.5"),
+                families=mlx_lm_text_families + ("qwen3.5",),
                 priority=100,
             ),
             AdapterRegistration(
                 name="mlx-lm-text-weights-component",
                 roles=frozenset({AdapterRole.COMPONENT}),
                 component_kind=ComponentKind.TEXT_WEIGHTS,
-                families=STANDARD_MLX_LM_TEXT_FAMILIES + ("qwen3_5", "qwen3.5"),
+                families=mlx_lm_text_families + ("qwen3.5",),
                 priority=100,
+            ),
+            AdapterRegistration(
+                name="mlx-lm-vision-encoder-component",
+                roles=frozenset({AdapterRole.COMPONENT}),
+                component_kind=ComponentKind.VISION_ENCODER,
+                families=mlx_lm_vision_families,
+                required_dependencies=frozenset({"mlx-lm"}),
+                priority=120,
+            ),
+            AdapterRegistration(
+                name="deepseek41-mlx-lm-vision-encoder-component",
+                roles=frozenset({AdapterRole.COMPONENT}),
+                component_kind=ComponentKind.VISION_ENCODER,
+                families=("deepseek_v41", "deepseek_v41_text"),
+                required_dependencies=frozenset({"mlx-lm"}),
+                priority=155,
             ),
         ]
     registrations.extend(
         [
+            AdapterRegistration(
+                name="gemma4-tokenizer-component",
+                roles=frozenset({AdapterRole.COMPONENT}),
+                component_kind=ComponentKind.TOKENIZER,
+                families=("gemma4_unified",),
+                required_dependencies=frozenset({"mlx-lm"}),
+                priority=150,
+            ),
+            AdapterRegistration(
+                name="gemma4-text-weights-component",
+                roles=frozenset({AdapterRole.COMPONENT}),
+                component_kind=ComponentKind.TEXT_WEIGHTS,
+                families=("gemma4_unified",),
+                required_dependencies=frozenset({"mlx-lm"}),
+                priority=150,
+            ),
+            AdapterRegistration(
+                name="gemma4-processor-component",
+                roles=frozenset({AdapterRole.COMPONENT}),
+                component_kind=ComponentKind.PROCESSOR,
+                families=("gemma4_unified",),
+                required_dependencies=frozenset({"mlx-lm"}),
+                priority=150,
+            ),
+            AdapterRegistration(
+                name="gemma4-vision-encoder-component",
+                roles=frozenset({AdapterRole.COMPONENT}),
+                component_kind=ComponentKind.VISION_ENCODER,
+                families=("gemma4_unified",),
+                required_dependencies=frozenset({"mlx-lm"}),
+                priority=150,
+            ),
+            AdapterRegistration(
+                name="mlx-lm-vision",
+                roles=frozenset(
+                    {AdapterRole.TASK, AdapterRole.FAMILY, AdapterRole.BACKEND}
+                ),
+                tasks=frozenset({ModelTask.GENERATION}),
+                input_modalities=frozenset(
+                    {Modality.TEXT, Modality.IMAGE}
+                ),
+                output_modalities=frozenset({Modality.TEXT}),
+                families=mlx_lm_vision_families,
+                backend="mlx-lm-vision-runtime",
+                required_components=frozenset(
+                    {
+                        ComponentKind.TOKENIZER,
+                        ComponentKind.TEXT_WEIGHTS,
+                        ComponentKind.VISION_ENCODER,
+                    }
+                ),
+                required_dependencies=frozenset({"mlx-lm"}),
+                supports_streaming=True,
+                priority=125,
+            ),
+            AdapterRegistration(
+                name="deepseek41-mlx-lm-vision",
+                roles=frozenset(
+                    {AdapterRole.TASK, AdapterRole.FAMILY, AdapterRole.BACKEND}
+                ),
+                tasks=frozenset({ModelTask.GENERATION}),
+                input_modalities=frozenset({Modality.TEXT, Modality.IMAGE}),
+                output_modalities=frozenset({Modality.TEXT}),
+                families=("deepseek_v41", "deepseek_v41_text"),
+                backend="deepseek41-mlx-lm-runtime",
+                required_components=frozenset(
+                    {ComponentKind.TOKENIZER, ComponentKind.TEXT_WEIGHTS, ComponentKind.VISION_ENCODER}
+                ),
+                required_dependencies=frozenset({"mlx-lm"}),
+                supports_streaming=True,
+                priority=155,
+            ),
+            AdapterRegistration(
+                name="gemma4-mlx-lm-vision",
+                roles=frozenset(
+                    {AdapterRole.TASK, AdapterRole.FAMILY, AdapterRole.BACKEND}
+                ),
+                tasks=frozenset({ModelTask.GENERATION}),
+                input_modalities=frozenset(
+                    {Modality.TEXT, Modality.IMAGE, Modality.VIDEO}
+                ),
+                output_modalities=frozenset({Modality.TEXT}),
+                families=("gemma4_unified",),
+                backend="gemma4-mlx-lm-vision-runtime",
+                required_components=frozenset(
+                    {
+                        ComponentKind.TOKENIZER,
+                        ComponentKind.TEXT_WEIGHTS,
+                        ComponentKind.PROCESSOR,
+                        ComponentKind.VISION_ENCODER,
+                    }
+                ),
+                required_dependencies=frozenset({"mlx-lm"}),
+                supports_streaming=True,
+                priority=150,
+            ),
             AdapterRegistration(
                 name="mlx-lm-standard",
                 roles=frozenset(
@@ -908,6 +1113,25 @@ def builtin_provider_registry() -> ProviderRegistry:
                 required_dependencies=frozenset({"mlx-lm"}),
                 supports_streaming=True,
                 priority=80,
+            ),
+            AdapterRegistration(
+                name="mlx-lm-generic-causal-text",
+                roles=frozenset(
+                    {AdapterRole.TASK, AdapterRole.FAMILY, AdapterRole.BACKEND}
+                ),
+                tasks=frozenset({ModelTask.GENERATION}),
+                input_modalities=frozenset({Modality.TEXT}),
+                output_modalities=frozenset({Modality.TEXT}),
+                families=generic_mlx_lm_text_families,
+                architecture_suffixes=("ForCausalLM",),
+                excluded_model_versions=("deepseek-v4.1",),
+                backend="mlx-lm-standard-runtime",
+                required_components=frozenset(
+                    {ComponentKind.TOKENIZER, ComponentKind.TEXT_WEIGHTS}
+                ),
+                required_dependencies=frozenset({"mlx-lm"}),
+                supports_streaming=True,
+                priority=85,
             ),
             AdapterRegistration(
                 name="qwen38-dflash-acceleration",
@@ -937,6 +1161,32 @@ def builtin_provider_registry() -> ProviderRegistry:
                 priority=110,
             ),
             AdapterRegistration(
+                name="qwen4-mtp-acceleration",
+                roles=frozenset({AdapterRole.OPTIMIZATION}),
+                tasks=frozenset({ModelTask.GENERATION}),
+                families=("qwen4_exp",),
+                compatible_family_adapters=("mlx-lm-standard", "qwen4-mlx-lm-vision"),
+                accelerations=frozenset({Acceleration.MTP}),
+                acceleration_artifact_requirements=(
+                    (
+                        Acceleration.MTP,
+                        AccelerationArtifactRequirement(
+                            model_types=frozenset({"qwen4_exp_mtp"}),
+                            architecture_tokens=("qwen4exmtp",),
+                            component_kinds=frozenset(
+                                {ComponentKind.DRAFT_WEIGHTS, ComponentKind.WEIGHTS_SHARD}
+                            ),
+                            matching_metadata_keys=("hidden_size", "vocab_size"),
+                        ),
+                    ),
+                ),
+                acceleration_component_adapters=(
+                    (Acceleration.MTP, ComponentKind.DRAFT_WEIGHTS, "qwen4-mtp-draft-component"),
+                ),
+                supports_streaming=True,
+                priority=120,
+            ),
+            AdapterRegistration(
                 name="qwen35-mlx-lm",
                 roles=frozenset(
                     {AdapterRole.TASK, AdapterRole.FAMILY, AdapterRole.BACKEND}
@@ -945,14 +1195,12 @@ def builtin_provider_registry() -> ProviderRegistry:
                 input_modalities=frozenset({Modality.TEXT}),
                 output_modalities=frozenset({Modality.TEXT}),
                 families=("qwen3_5", "qwen3.5"),
-                excluded_model_versions=("qwen3.8",),
                 backend="qwen35-runtime",
                 required_components=frozenset(
                     {ComponentKind.TOKENIZER, ComponentKind.TEXT_WEIGHTS}
                 ),
                 required_dependencies=frozenset({"mlx-lm"}),
                 accelerations=frozenset({Acceleration.MTP, Acceleration.DFLASH}),
-                acceleration_backend_versions=((Acceleration.MTP, "mlx-vlm", "0.7.2"),),
                 acceleration_artifact_requirements=(
                     (
                         Acceleration.MTP,
@@ -977,10 +1225,7 @@ def builtin_provider_registry() -> ProviderRegistry:
                         ),
                     ),
                 ),
-                # DFlash uses MLX-LM directly and does not depend on the
-                # separate MLX-VLM MTP implementation.
                 acceleration_dependencies=(
-                    (Acceleration.MTP, frozenset({"mlx-vlm"})),
                     (Acceleration.DFLASH, frozenset({"dflash"})),
                 ),
                 acceleration_component_adapters=(
@@ -1000,7 +1245,93 @@ def builtin_provider_registry() -> ProviderRegistry:
                 # provider. Qwen3.x checkpoints advertise vision metadata
                 # even when no media is present; Rapid-MLX uses the same
                 # explicit text-only lane to avoid MLLM overhead.
-                priority=120,
+                priority=160,
+            ),
+            AdapterRegistration(
+                name="qwen25-mlx-lm-vision",
+                roles=frozenset(
+                    {AdapterRole.TASK, AdapterRole.FAMILY, AdapterRole.BACKEND}
+                ),
+                tasks=frozenset({ModelTask.GENERATION}),
+                input_modalities=frozenset(
+                    {Modality.TEXT, Modality.IMAGE, Modality.VIDEO}
+                ),
+                output_modalities=frozenset({Modality.TEXT}),
+                families=("qwen2_5_vl",),
+                backend="qwen25-mlx-lm-runtime",
+                required_dependencies=frozenset({"mlx-lm"}),
+                supports_streaming=True,
+                priority=150,
+            ),
+            AdapterRegistration(
+                name="qwen35-minimlx-vision",
+                roles=frozenset(
+                    {AdapterRole.TASK, AdapterRole.FAMILY, AdapterRole.BACKEND}
+                ),
+                tasks=frozenset({ModelTask.GENERATION}),
+                input_modalities=frozenset(
+                    {Modality.TEXT, Modality.IMAGE, Modality.VIDEO}
+                ),
+                output_modalities=frozenset({Modality.TEXT}),
+                families=("qwen3_5", "qwen3.5"),
+                backend="qwen35-minimlx-vision-runtime",
+                required_components=frozenset(
+                    {
+                        ComponentKind.TOKENIZER,
+                        ComponentKind.TEXT_WEIGHTS,
+                        ComponentKind.PROCESSOR,
+                        ComponentKind.VISION_ENCODER,
+                    }
+                ),
+                required_dependencies=frozenset({"mlx-lm"}),
+                accelerations=frozenset({Acceleration.MTP}),
+                acceleration_artifact_requirements=(
+                    (
+                        Acceleration.MTP,
+                        AccelerationArtifactRequirement(
+                            model_types=frozenset({"qwen3_5_mtp"}),
+                            architecture_tokens=("qwen3_5mtp",),
+                            component_kinds=frozenset(
+                                {ComponentKind.DRAFT_WEIGHTS, ComponentKind.WEIGHTS_SHARD}
+                            ),
+                            matching_metadata_keys=("hidden_size", "vocab_size"),
+                        ),
+                    ),
+                ),
+                acceleration_component_adapters=(
+                    (
+                        Acceleration.MTP,
+                        ComponentKind.DRAFT_WEIGHTS,
+                        "qwen35-mtp-draft-component",
+                    ),
+                ),
+                supports_streaming=True,
+                priority=150,
+            ),
+            AdapterRegistration(
+                name="qwen4-mlx-lm-vision",
+                roles=frozenset(
+                    {AdapterRole.TASK, AdapterRole.FAMILY, AdapterRole.BACKEND}
+                ),
+                tasks=frozenset({ModelTask.GENERATION}),
+                input_modalities=frozenset(
+                    {Modality.TEXT, Modality.IMAGE, Modality.VIDEO}
+                ),
+                output_modalities=frozenset({Modality.TEXT}),
+                families=("qwen4_exp",),
+                backend="qwen4-mlx-lm-vision-runtime",
+                required_components=frozenset(
+                    {
+                        ComponentKind.TOKENIZER,
+                        ComponentKind.TEXT_WEIGHTS,
+                        ComponentKind.PROCESSOR,
+                        ComponentKind.VISION_ENCODER,
+                    }
+                ),
+                required_dependencies=frozenset({"mlx-lm"}),
+                accelerations=frozenset({Acceleration.MTP}),
+                supports_streaming=True,
+                priority=160,
             ),
             AdapterRegistration(
                 name="qwen35-performance-overlay",
@@ -1010,108 +1341,6 @@ def builtin_provider_registry() -> ProviderRegistry:
                 excluded_model_versions=("qwen3.8",),
                 supports_streaming=True,
                 priority=100,
-            ),
-            # Vision-language execution is a separate provider so the
-            # resolver can require both the VLM dependency and the checkpoint
-            # vision artifacts without weakening the text-only route.
-            AdapterRegistration(
-                name="qwen35-vlm",
-                roles=frozenset(
-                    {AdapterRole.TASK, AdapterRole.FAMILY, AdapterRole.BACKEND}
-                ),
-                tasks=frozenset({ModelTask.GENERATION}),
-                input_modalities=frozenset({Modality.TEXT, Modality.IMAGE, Modality.VIDEO}),
-                output_modalities=frozenset({Modality.TEXT}),
-                families=("qwen3_5", "qwen3.5"),
-                excluded_model_versions=("qwen3.8",),
-                backend="qwen35-vlm",
-                required_components=frozenset(
-                    {
-                        ComponentKind.TOKENIZER,
-                        ComponentKind.TEXT_WEIGHTS,
-                        ComponentKind.PROCESSOR,
-                        ComponentKind.VISION_ENCODER,
-                    }
-                ),
-                required_dependencies=frozenset({"mlx-vlm"}),
-                supports_streaming=True,
-                priority=110,
-            ),
-            # Family-neutral VLM route. mlx-vlm owns architecture-specific
-            # loading/preprocessing; this registration only requires the
-            # checkpoint's actual vision components and shared backend. It
-            # is a fallback for checkpoints without a compatible text-only
-            # provider. Text-only requests should use the standard MLX-LM
-            # route when available; image/video requests match this provider
-            # because the text-only route does not accept those modalities.
-            AdapterRegistration(
-                name="mlx-vlm-generation",
-                roles=frozenset(
-                    {AdapterRole.TASK, AdapterRole.FAMILY, AdapterRole.BACKEND}
-                ),
-                tasks=frozenset({ModelTask.GENERATION}),
-                input_modalities=frozenset({Modality.TEXT, Modality.IMAGE, Modality.VIDEO}),
-                output_modalities=frozenset({Modality.TEXT}),
-                backend="mlx-vlm-runtime",
-                required_components=frozenset(
-                    {
-                        ComponentKind.TOKENIZER,
-                        ComponentKind.TEXT_WEIGHTS,
-                        ComponentKind.PROCESSOR,
-                        ComponentKind.VISION_ENCODER,
-                    }
-                ),
-                required_dependencies=frozenset({"mlx-vlm"}),
-                excluded_model_versions=("inkling-2-mini",),
-                supports_streaming=True,
-                priority=70,
-            ),
-            AdapterRegistration(
-                name="qwen38-vlm",
-                roles=frozenset(
-                    {AdapterRole.TASK, AdapterRole.FAMILY, AdapterRole.BACKEND}
-                ),
-                tasks=frozenset({ModelTask.GENERATION}),
-                input_modalities=frozenset({Modality.TEXT, Modality.IMAGE, Modality.VIDEO}),
-                output_modalities=frozenset({Modality.TEXT}),
-                families=("qwen4_exp",),
-                backend="mlx-vlm-runtime",
-                required_components=frozenset(
-                    {
-                        ComponentKind.TOKENIZER,
-                        ComponentKind.TEXT_WEIGHTS,
-                        ComponentKind.PROCESSOR,
-                        ComponentKind.VISION_ENCODER,
-                    }
-                ),
-                required_dependencies=frozenset({"mlx-vlm"}),
-                supports_streaming=True,
-                priority=130,
-            ),
-            AdapterRegistration(
-                name="deepseek41-mlx-vlm",
-                roles=frozenset(
-                    {AdapterRole.TASK, AdapterRole.FAMILY, AdapterRole.BACKEND}
-                ),
-                tasks=frozenset({ModelTask.GENERATION}),
-                input_modalities=frozenset({Modality.TEXT, Modality.IMAGE, Modality.VIDEO}),
-                output_modalities=frozenset({Modality.TEXT}),
-                required_model_versions=("deepseek-v4.1",),
-                backend="deepseek41-mlx-vlm-runtime",
-                required_components=frozenset(
-                    {
-                        ComponentKind.TOKENIZER,
-                        ComponentKind.TEXT_WEIGHTS,
-                        ComponentKind.PROCESSOR,
-                        ComponentKind.VISION_ENCODER,
-                        ComponentKind.ENGRAM_TABLE,
-                        ComponentKind.SPARSE_INDEXER,
-                        ComponentKind.DRAFT_WEIGHTS,
-                    }
-                ),
-                required_dependencies=frozenset({"mlx-vlm"}),
-                supports_streaming=True,
-                priority=140,
             ),
         ]
     )
@@ -1140,6 +1369,7 @@ def describe_model(model_dir: str | Path) -> ModelDescriptor:
     text_config = config.get("text_config")
     if not isinstance(text_config, dict):
         text_config = {}
+    text_model_type = str(text_config.get("model_type") or model_type).lower()
     capabilities: set[str] = set()
     num_experts = text_config.get("num_experts", config.get("num_experts"))
     experts_per_token = text_config.get(
@@ -1163,7 +1393,6 @@ def describe_model(model_dir: str | Path) -> ModelDescriptor:
     )
     is_deepseek41_flash = (
         re.search(r"deepseek[._-]?v4[._-]?1", family_facts) is not None
-        or "deepseek-v4.1-flash" in repository_id.lower()
     )
     if is_qwen35:
         capabilities.update(
@@ -1190,17 +1419,26 @@ def describe_model(model_dir: str | Path) -> ModelDescriptor:
                 "single_request",
                 "causal_encoder_decoder",
                 "compressed_sparse_attention",
-                "engram_memory",
                 "hyper_connections",
-                "dspark_mtp",
                 "ssd_offload_candidate",
             }
         )
+    engram_layer_ids = text_config.get(
+        "engram_layer_ids", config.get("engram_layer_ids", ())
+    )
+    has_engram_config = bool(engram_layer_ids)
     vision_config_keys = (
         "vision_config", "vit_config", "mm_vision_tower", "vision_tower",
         "vision_model", "visual", "image_encoder", "image_processor",
     )
-    has_vision = any(
+    text_config = text_config if isinstance(text_config, dict) else {}
+    try:
+        deepseek_vision_layers = int(
+            config.get("vision_n_layers", text_config.get("vision_n_layers", 0)) or 0
+        )
+    except (TypeError, ValueError):
+        deepseek_vision_layers = 0
+    has_vision = deepseek_vision_layers > 0 or any(
         value not in (None, False, "", {}, [])
         for key in vision_config_keys
         for value in (config.get(key),)
@@ -1248,6 +1486,28 @@ def describe_model(model_dir: str | Path) -> ModelDescriptor:
         )
     components = _describe_components(path, config)
     component_kinds = {component.kind for component in components if component.present}
+    if has_engram_config or ComponentKind.ENGRAM_TABLE in component_kinds:
+        capabilities.add("engram_memory")
+    if is_deepseek41_flash and ComponentKind.DRAFT_WEIGHTS in component_kinds:
+        capabilities.add("dspark_mtp")
+    deepseek41_text_compatible = (
+        model_type.lower() in {"deepseek_v41", "deepseek_v41_text"}
+        and text_model_type == "deepseek_v41_text"
+        and not has_vision
+        and not has_video
+        and not has_engram_config
+        and ComponentKind.ENGRAM_TABLE not in component_kinds
+    )
+    deepseek41_vision_compatible = (
+        model_type.lower() in {"deepseek_v41", "deepseek_v41_text"}
+        and text_model_type == "deepseek_v41_text"
+        and deepseek_vision_layers > 0
+        and has_vision
+        and not has_video
+        and not has_engram_config
+        and ComponentKind.ENGRAM_TABLE not in component_kinds
+        and ComponentKind.VISION_ENCODER in component_kinds
+    )
     return ModelDescriptor(
         model_dir=str(path),
         model_type=model_type,
@@ -1256,6 +1516,7 @@ def describe_model(model_dir: str | Path) -> ModelDescriptor:
         capabilities=frozenset(capabilities),
         metadata={
             "repository_id": repository_id,
+            "processor_type": config.get("processor_type"),
             "has_vision": has_vision,
             "has_video": has_video,
             "has_audio": bool(config.get("audio_config") or config.get("audio")),
@@ -1289,7 +1550,11 @@ def describe_model(model_dir: str | Path) -> ModelDescriptor:
             ),
             "is_qwen38_flash_next": is_qwen38_flash_next,
             "is_deepseek41_flash": is_deepseek41_flash,
+            "text_model_type": text_model_type,
+            "deepseek41_text_compatible": deepseek41_text_compatible,
+            "deepseek41_vision_compatible": deepseek41_vision_compatible,
             "has_engram": ComponentKind.ENGRAM_TABLE in component_kinds,
+            "has_engram_config": has_engram_config,
             "has_sparse_indexer": ComponentKind.SPARSE_INDEXER in component_kinds,
             "has_dspark": ComponentKind.DRAFT_WEIGHTS in component_kinds,
             "total_weight_bytes": _checkpoint_weight_bytes(path),
@@ -1398,11 +1663,24 @@ def _describe_components(path: Path, config: dict) -> tuple:
             )
         ):
             roles.append(ComponentKind.VISION_ENCODER)
-        if any(token in names for token in ("projector", "merger", "multi_modal_projector")):
+        if any(
+            token in names
+            for token in ("projector", "merger", "multi_modal_projector", "aligner.")
+        ):
             roles.append(ComponentKind.PROJECTOR)
         if any(token in names for token in ("audio_tower", "audio_encoder", "audio.", "vocoder")):
             roles.append(ComponentKind.AUDIO_ENCODER)
-        if any(token in names for token in ("language_model.", "embed_tokens", "model.layers.")):
+        if any(
+            token in names
+            for token in (
+                "language_model.",
+                "embed_tokens",
+                "model.layers.",
+                # DeepSeek V4.1 MLX checkpoints store text transformer
+                # tensors directly under `layers.*` (without `model.`).
+                "layers.0.",
+            )
+        ):
             roles.append(ComponentKind.TEXT_WEIGHTS)
         if not roles:
             roles.append(ComponentKind.TEXT_WEIGHTS)
@@ -1411,7 +1689,16 @@ def _describe_components(path: Path, config: dict) -> tuple:
                 ArtifactComponent(filename, role, filename, required=role is ComponentKind.TEXT_WEIGHTS, present=present)
             )
     present_kinds = {component.kind for component in components if component.present}
-    if any(
+    text_config = config.get("text_config", {})
+    if not isinstance(text_config, dict):
+        text_config = {}
+    try:
+        declared_vision_layers = int(
+            config.get("vision_n_layers", text_config.get("vision_n_layers", 0)) or 0
+        )
+    except (TypeError, ValueError):
+        declared_vision_layers = 0
+    if declared_vision_layers > 0 or any(
         config.get(key)
         for key in (
             "vision_config", "vit_config", "mm_vision_tower", "vision_tower",

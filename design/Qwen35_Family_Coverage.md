@@ -23,9 +23,11 @@ configuration independently from its quantized or community-converted files.
 | Qwen3.5-397B-A17B | MoE | Yes | Yes | Static text/VLM route pass | Not run |
 
 The official release list is maintained in the [Qwen model repository](https://github.com/QwenLM/Qwen3.8).
-Its MLX guidance currently identifies `mlx-lm` for text and `mlx-vlm` for
-vision-language execution of Qwen3.5; MiniMLX must still validate its own
-provider route and version compatibility.
+The upstream MLX guidance captured when this section was written referred to
+`mlx-lm` for text and `mlx-vlm` for vision-language execution. That historical
+recommendation does not describe MiniMLX's runtime: MiniMLX now uses the MLX-LM
+target with its own registered vision/processor components, and migration parity
+is tracked separately in [`MLX_VLM_Reduction_Plan.md`](MLX_VLM_Reduction_Plan.md).
 
 ## Quantization coverage
 

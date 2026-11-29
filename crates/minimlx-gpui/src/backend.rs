@@ -1829,6 +1829,7 @@ impl Backend {
                 .saturating_add(required.saturating_sub(estimate_model_weight_memory(model_path)));
             required = required.saturating_add((cache_gb * 1_000_000_000.0) as u64);
         }
+        let mut draft_working_memory = 0_u64;
         if let Some(options) = model_options {
             for draft_path in [
                 options.mtp_draft_model.as_deref(),
@@ -1837,7 +1838,14 @@ impl Backend {
             .into_iter()
             .flatten()
             {
-                required = required.saturating_add(estimate(draft_path));
+                let draft_memory = estimate(draft_path);
+                required = required.saturating_add(draft_memory);
+                if paged {
+                    // Unlike file-backed target experts, the selected draft is
+                    // resident while generating and must fit in current free
+                    // memory before paging can safely start.
+                    draft_working_memory = draft_working_memory.saturating_add(draft_memory);
+                }
             }
         }
 
@@ -1854,6 +1862,7 @@ impl Backend {
                 self.last_worker_model_options.as_ref()
             };
             let mut releasable = estimate_model_weight_memory(loaded_model);
+            let mut releasable_draft_memory = 0_u64;
             if let Some(options) = previous_options {
                 for draft_path in [
                     options.mtp_draft_model.as_deref(),
@@ -1862,11 +1871,17 @@ impl Backend {
                 .into_iter()
                 .flatten()
                 {
-                    releasable =
-                        releasable.saturating_add(estimate_model_weight_memory(draft_path));
+                    let draft_memory = estimate_model_weight_memory(draft_path);
+                    releasable = releasable.saturating_add(draft_memory);
+                    releasable_draft_memory = releasable_draft_memory.saturating_add(draft_memory);
                 }
             }
             required = required.saturating_sub(releasable);
+            paging_working_memory = paging_working_memory
+                .saturating_add(draft_working_memory)
+                .saturating_sub(releasable_draft_memory);
+        } else {
+            paging_working_memory = paging_working_memory.saturating_add(draft_working_memory);
         }
 
         let available = total.saturating_sub(used);
@@ -1880,12 +1895,14 @@ impl Backend {
         // macOS. Requiring their entire estimated size to be free at once
         // defeats paging. Still require enough total RAM for the conservative
         // estimate and enough currently available RAM for cache and KV growth.
-        let paging_can_proceed = paged
-            && total >= needed
-            && available >= paging_working_memory.saturating_add(headroom)
-            && model_options.is_none_or(|options| {
-                options.mtp_draft_model.is_none() && options.dflash_draft_model.is_none()
-            });
+        let paging_can_proceed = paged_load_can_proceed(
+            paged,
+            total,
+            available,
+            required,
+            paging_working_memory,
+            headroom,
+        );
         if available < needed && !paging_can_proceed {
             return Err(format!(
                 "Model load blocked to protect unified memory: estimated additional use is {}, only {} is currently available, and {} is reserved for macOS. Choose a smaller model or context, or close other apps first.",
@@ -3007,6 +3024,19 @@ fn estimate_model_runtime_memory(model_path: &str, context_tokens: u32) -> u64 {
     weight_memory.saturating_add(kv_cache.saturating_mul(3) / 2)
 }
 
+fn paged_load_can_proceed(
+    paged: bool,
+    total_memory: u64,
+    available_memory: u64,
+    required_memory: u64,
+    paging_working_memory: u64,
+    headroom: u64,
+) -> bool {
+    paged
+        && total_memory >= required_memory.saturating_add(headroom)
+        && available_memory >= paging_working_memory.saturating_add(headroom)
+}
+
 fn memory_headroom(total_memory: u64) -> u64 {
     total_memory
         .saturating_mul(MEMORY_HEADROOM_PERCENT)
@@ -3385,6 +3415,37 @@ mod model_discovery_tests {
             super::memory_headroom(128 * super::GIB),
             2 * super::GIB + super::GIB * 56 / 100
         );
+    }
+
+    #[test]
+    fn ssd_paging_admits_a_resident_draft_when_its_working_set_fits() {
+        // Required memory covers the conservative whole-model capacity;
+        // currently available memory only needs the resident pager working
+        // set, including the selected draft.
+        assert!(super::paged_load_can_proceed(
+            true,
+            64,
+            22,
+            40,
+            20, // expert cache plus resident MTP/DFlash draft
+            2,
+        ));
+        assert!(!super::paged_load_can_proceed(
+            true,
+            64,
+            21,
+            40,
+            20,
+            2,
+        ));
+        assert!(!super::paged_load_can_proceed(
+            false,
+            64,
+            64,
+            40,
+            20,
+            2,
+        ));
     }
 
     #[test]

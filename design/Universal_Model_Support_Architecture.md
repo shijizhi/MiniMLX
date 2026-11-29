@@ -1,5 +1,10 @@
 # MiniMLX 全类型模型支持架构与实施规划
 
+> 当前迁移约束（2026-11-27）：MiniMLX 正在以 MLX-LM 替换 mlx-vlm。运行时及发布依赖
+> 不再以 mlx-vlm 提供视觉 target；视觉路径使用 MLX-LM target，并由已登记的 MiniMLX
+> 最小组件补齐该锁定版本尚未提供的 processor/vision/input-embedding 桥接。迁移状态与
+> 尚待设备验收项以 [`MLX_VLM_Reduction_Plan.md`](MLX_VLM_Reduction_Plan.md) 为准。
+
 ## 目标
 
 MiniMLX 的目标是覆盖 oMLX 所提供的模型任务与输入/输出模态，并保持模型家族、检查点格式、推理后端可独立扩展。支持范围包含文本生成、视觉语言/OCR、embedding、多模态 embedding、reranking、语音识别、语音生成、语音到语音，以及后续出现的新任务；视频作为输入模态进入支持契约。
@@ -14,7 +19,7 @@ MiniMLX 的目标是覆盖 oMLX 所提供的模型任务与输入/输出模态�
 
 1. **任务、模态、结构、加速、后端正交建模**：MoE 是结构，不是任务；图像是模态，不是执行引擎；MTP/dFlash 是生成加速能力，不是独立模型任务。
 2. **发现与执行解耦**：发现器只报告检查点事实、文件组件和证据；解析器依据请求、检查点和运行环境生成执行计划；适配器执行计划。
-3. **显式且可组合的适配器**：任务适配器定义输入输出语义；家族适配器处理模型结构差异；后端适配器封装 mlx-lm、mlx-vlm、mlx-audio 或 MiniMLX 原生实现；组件适配器处理视觉塔、投影器、声码器、draft 等组件。由注册表解析组合，不以大型 if/else 路由表承载全部逻辑。
+3. **显式且可组合的适配器**：任务适配器定义输入输出语义；家族适配器处理模型结构差异；后端适配器封装 MLX-LM、mlx-audio 或 MiniMLX 原生实现；组件适配器处理视觉塔、投影器、声码器、draft 等组件。由注册表解析组合，不以大型 if/else 路由表承载全部逻辑。
 4. **未知和冲突要显式失败**：识别证据不足、组件缺失、能力冲突、依赖不满足时，返回可诊断结果，不静默误路由或悄悄降级。
 5. **稳定的公共协议**：Rust/Python IPC 和外部 API 使用与具体模型无关的有类型请求/结果；增量扩展字段保持向后兼容。
 6. **功能正确性先于性能路径**：每个专用执行器有通用或安全 fallback；优化能力只有在正确性和门控条件通过后才启用。
@@ -31,7 +36,7 @@ MiniMLX 的目标是覆盖 oMLX 所提供的模型任务与输入/输出模态�
 | Structure | dense, MoE, hybrid_attention, encoder_decoder, diffusion | 对执行器有意义的结构属性 |
 | Acceleration | MTP, dFlash, speculative, quantized_kv | 可选生成或缓存加速，带兼容性约束 |
 | Artifact component | config, tokenizer, processor, text_weights, vision_encoder, projector, audio_encoder, decoder, vocoder, draft_weights, shard | 检查点必需/可选组件及来源文件 |
-| Backend | mlx_lm, mlx_vlm, mlx_audio, minimlx_native, future | 实际加载/执行实现以及版本/硬件要求 |
+| Backend | mlx_lm, mlx_audio, minimlx_native, future | 实际加载/执行实现以及版本/硬件要求 |
 
 ### 核心实体
 
@@ -54,7 +59,7 @@ MiniMLX 的目标是覆盖 oMLX 所提供的模型任务与输入/输出模态�
 请求 / 检查点 / 运行环境
           ↓
 通用基线（默认且完整）
-MLX-LM / MLX-VLM 等受支持上游实现
+MLX-LM 等受支持上游 target；必要时由 MiniMLX vision components 补齐视觉桥接
           ↓ 复用基线接口、权重与生命周期
 性能优化层（可选、可组合、可单独关闭）
 已测量的 kernel / cache / prefill / decode / batching 等专项实现
@@ -82,10 +87,11 @@ MLX-LM / MLX-VLM 等受支持上游实现
 `model_type` 不等于共享 MiniMLX 专项优化。
 
 当前实现已把检查点仓库身份纳入 provider 匹配：Qwen3.8 从 Qwen3.5 专用 provider
-排除，文本请求解析到通用 MLX-LM，图像/视频请求解析到通用 MLX-VLM；Runtime 按
-`ExecutionPlan` 选具体 loader。计划已记录 baseline 和 optimization provider；Qwen3.5
-普通文本/VLM加载复用独立 baseline 实例，自动启用的性能初始化失败会禁用该 overlay
-后回退；通过专项环境选项明确请求的优化失败则保留错误并直接报告。
+排除，文本请求解析到通用 MLX-LM，已登记的图像/视频请求解析到 MLX-LM target 加
+MiniMLX vision components；Runtime 按 `ExecutionPlan` 选具体 loader。计划已记录
+baseline 和 optimization provider；Qwen3.5 文本/视觉路径复用 MLX-LM target 与
+MiniMLX components，自动启用的性能初始化失败会禁用该 overlay 后回退；通过专项
+环境选项明确请求的优化失败则保留错误并直接报告。
 overlay 安装协调已移入 `adapters/qwen35_overlay.py`；专用 hook、自定义生成、视觉特征
 缓存和 profiling 算法由 `adapters/qwen35_optimization.py` 实现，并通过 overlay 组合到基线上。`Qwen35Adapter`
 保留加载/卸载、版本匹配和 MTP/DFlash acceleration 路由。

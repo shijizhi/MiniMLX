@@ -1,4 +1,5 @@
 import json
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -182,6 +183,80 @@ class OffloadPlanningTests(unittest.TestCase):
             self.assertEqual(store.read("layer.weight"), b"abcdef")
             session = Qwen38OffloadSession.open(root, index_path=index_path)
             self.assertEqual(session.read_array("layer.weight").tolist(), [97, 98, 99, 100, 101, 102])
+            session.close()
+
+    def test_indexed_reads_support_packed_u32_and_raw_bfloat16(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tensors = {
+                "expert.weight": {
+                    "dtype": "U32",
+                    "shape": [2],
+                    "data_offsets": [0, 8],
+                },
+                "expert.scales": {
+                    "dtype": "BF16",
+                    "shape": [2],
+                    "data_offsets": [8, 12],
+                },
+            }
+            header = json.dumps(tensors, separators=(",", ":")).encode()
+            header += b" " * ((-len(header)) % 8)
+            payload = struct.pack("<IIHH", 0x12345678, 0x9ABCDEF0, 0x3F80, 0x4000)
+            (root / "model-00001.safetensors").write_bytes(
+                struct.pack("<Q", len(header)) + header + payload
+            )
+            (root / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {
+                    "expert.weight": "model-00001.safetensors",
+                    "expert.scales": "model-00001.safetensors",
+                }})
+            )
+
+            session = Qwen38OffloadSession.open(root)
+            try:
+                weights = session.read_array("expert.weight")
+                scales = session.read_array("expert.scales")
+            finally:
+                session.close()
+
+            self.assertEqual(weights.dtype.name, "uint32")
+            self.assertEqual(weights.tolist(), [0x12345678, 0x9ABCDEF0])
+            self.assertEqual(scales.dtype.name, "uint16")
+            self.assertEqual(scales.tolist(), [0x3F80, 0x4000])
+
+    def test_qwen38_session_parallel_reads_and_closes_reader_pool(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            header = json.dumps(
+                {
+                    "layer.weight": {"dtype": "U8", "shape": [3], "data_offsets": [0, 3]},
+                    "layer.other": {"dtype": "U8", "shape": [3], "data_offsets": [3, 6]},
+                },
+                separators=(",", ":"),
+            ).encode()
+            (root / "model-00001.safetensors").write_bytes(
+                len(header).to_bytes(8, "little") + header + b"abcdef"
+            )
+            (root / "model.safetensors.index.json").write_text(
+                json.dumps(
+                    {"weight_map": {
+                        "layer.weight": "model-00001.safetensors",
+                        "layer.other": "model-00001.safetensors",
+                    }}
+                )
+            )
+
+            session = Qwen38OffloadSession.open(root, cache_bytes=32)
+            self.assertEqual(
+                {key: value.tolist() for key, value in session.read_arrays_parallel(
+                    ["layer.other", "layer.weight", "layer.other"]
+                ).items()},
+                {"layer.other": [100, 101, 102], "layer.weight": [97, 98, 99]},
+            )
+            session.close()
+            with self.assertRaisesRegex(RuntimeError, "session is closed"):
+                session.read_arrays_parallel(["layer.weight"])
 
     def test_qwen38_session_builds_index_and_prefetches_cached_tensors(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

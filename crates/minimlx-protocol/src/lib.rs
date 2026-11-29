@@ -595,7 +595,7 @@ mod tests {
                 "error": "RuntimeError: dependency unavailable",
                 "error_code": "dependency_blocked",
                 "retryable": true,
-                "details": {"missing_dependencies": ["mlx-vlm"]}
+                "details": {"missing_dependencies": ["test-backend"]}
             }"#,
         )
         .expect("decode structured runtime error");
@@ -608,7 +608,7 @@ mod tests {
             } => {
                 assert_eq!(error_code, Some(RuntimeErrorCode::DependencyBlocked));
                 assert!(retryable);
-                assert_eq!(details["missing_dependencies"][0], "mlx-vlm");
+                assert_eq!(details["missing_dependencies"][0], "test-backend");
             }
             _ => panic!("expected error response"),
         }

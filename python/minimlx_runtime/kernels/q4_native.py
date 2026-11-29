@@ -134,7 +134,7 @@ def install_q4_native_mlp(model, min_tokens: int = 2048) -> bool:
     from mlx import nn
     from .mlp import _qwen35_mlp_types
 
-    mlp_types = _qwen35_mlp_types()
+    mlp_types = _qwen35_mlp_types(model)
     if not mlp_types:
         return False
     installed_types = 0

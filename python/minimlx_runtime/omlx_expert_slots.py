@@ -10,15 +10,28 @@ def _use_legacy_prefill(shape):
     return len(shape) >= 3 and shape[-2] > 8
 
 
+def _is_offloaded_switch_glu(layer):
+    """Recognize the loaded pager layer without importing its provider package."""
+    layer_type = type(layer)
+    return (
+        layer_type.__name__ == "OffloadedSwitchGLU"
+        and callable(getattr(layer_type, "__call__", None))
+        and all(hasattr(layer, name) for name in ("layer_id", "activation", "gate_proj", "up_proj", "down_proj"))
+    )
+
+
 def install_omlx_expert_slots(model, controller):
     import mlx.core as mx
     import mlx.nn as nn
     import numpy as np
-    from mlx_vlm.models.switch_layers import OffloadedSwitchGLU
     from .omlx_kernels.moe_expert_offload import OffloadSwitchGLU, _ReadPlan
 
     store = controller.store
-    layers = [(path, layer) for path, layer in model.named_modules() if isinstance(layer, OffloadedSwitchGLU)]
+    layers = [
+        (path, layer)
+        for path, layer in model.named_modules()
+        if _is_offloaded_switch_glu(layer)
+    ]
     if not layers:
         raise RuntimeError("No offloaded expert layers found")
     original_budget = store._budget

@@ -34,21 +34,53 @@ ModelDescriptor
 SSD offload。Engram 表必须有独立的 page budget，不能和普通 expert cache 共用一个
 不透明的容量值。
 
-## 必须新增的执行组件
+## 初始调研提案（不是当前迁移验收清单）
 
-1. `DeepSeek41TensorLayout`：识别 encoder、decoder、sparse-attention indexer、Engram
-   table、Hyper-Connections 和 DSpark tensors。
-2. `EngramPageStore`：按 hash row/page 读取 N-gram 表，支持 page-level LRU 和异步预取。
-3. `DeepSeek41Router`：实现 384 experts / top-6 主路由、图像 token 专用 routing bias
-   和 shared expert 合并。
-4. `DeepSeek41CEDCache`：分别管理 encoder output、压缩 KV 和 decoder global KV。
-5. `DSparkExecutor`：独立于 Qwen MTP，先作为可选加速组件接入。
+下列组件来自最初的架构推演，不能据此扩展本次 `mlx-vlm` 替换范围。迁移验收只要求
+保留旧 VLM 实际具备的能力；旧实现没有相应的配置/权重/执行契约时，不把它们设为
+阻塞项。
+
+1. `DeepSeek41TensorLayout`：可能用于更全面的 checkpoint 结构清单；当前专家分页发现器
+   只识别已验证所需的 routed-expert tensors。
+2. `EngramPageStore`：当前不属于迁移门槛；锁定的旧 VLM 没有已确认的 Engram 执行契约。
+3. `DeepSeek41Router`：当前 MiniMLX target 已补 image-aware routing；checkpoint 数值仍待验证。
+4. 独立的 `DeepSeek41CEDCache`：当前复用 MLX-LM cache；仅在旧路径对照证明缺少状态时再扩展。
+5. `DSparkExecutor`：当前 MLX-LM/VLM 对照未证明它是旧路径支持能力，不纳入本迁移验收。
 
 ## 当前阶段
 
-本阶段只完成模型事实识别和能力声明，不让现有 `mlx-lm` 或 Qwen executor 错误加载
-DeepSeek V4.1。真实执行器需要先验证 Apple MLX 是否已有 `deepseek_v41` backend；
-若没有，应先做 CPU/headless tensor-layout fixture，再实现 MLX/Metal 层。
+模型能力检查后的实现边界需要与最初方案区分：锁定的 MLX-LM 包含 `deepseek_v41`
+文本 target，但标准 sanitizer 会丢弃视觉和 Engram 权重。当前 MiniMLX
+`DeepSeek41MLXLmAdapter` 使用 MLX-LM 的 target/layers/cache，并通过 MiniMLX-owned
+model class、vision tower、aligner、processor 与 image-aware attention/router bridge
+补齐视觉输入路径；生产路径不再调用 mlx-vlm。
+
+低内存 expert 路径由 MiniMLX builder 建立 `.minimlx-deepseek41-mlx-lm-experts`
+sidecar，并把通用 MiniMLX pager 接到该 MLX-LM target；sidecar 使用 MLX-LM stacked
+expert 权重布局。只有内存规划选择 SSD 分页时才构建 sidecar，内存足够时仍走普通
+加载。旧的 `python -m mlx_vlm moe_offload` repacker 与 VLM native pager 回退已删除。
+这条路径目前只有 synthetic schema/lifecycle headless 覆盖，没有真实 checkpoint 或
+Metal 输出验收。Engram 配置仍被拒绝；`DeepSeek41TensorLayout` 与 `EngramPageStore`
+尚未连接到 forward，因此不能声称 MiniMLX 已实现 Engram SSD 分页。
+
+### mlx-vlm 移除专项：媒体 target 的接口差异
+
+2026-11-26 对照锁定安装源码后，确认 MLX-LM `deepseek_v41` 与 mlx-vlm `deepseek_v4`
+不能只通过给 MLX-LM target 加一个 `inputs_embeds` 参数互换。MLX-LM TextModel 从
+token ID 内部做 embedding，并生成因果 `window_idx`；VLM 路径还要接受图像 sentinel
+embedding、构造图像区间双向局部 attention mask，并对带图像的增量 cache prefill
+拒绝继续执行。两套逐层接口分别依赖 MLX-LM `LayerCache`/compressed sparse indices
+和 VLM 的显式 mask/causal 参数，因此需先确认两者 target 层和权重映射的逐项对应，
+再实现 MiniMLX-owned bridge。不得仅凭 `deepseek_v41` family 名、相近 checkpoint
+key 或 headless 路由测试切换视觉请求。
+
+当前环境没有 Metal device，也没有本地 DeepSeek V4.1 checkpoint；现有静态源码核查
+只能定义适配边界，不能验证 checkpoint 映射、视觉 logits、cache 事务或分页行为。
+
+要完成 DeepSeek V4.1 的 VLM 替换，仍需用真实检查点验收 MiniMLX/MLX-LM 图像生成与
+cache 行为、内存足够时的普通加载，以及内存不足时真实生效的 routed-expert SSD 分页。
+这些仍是后续目标，不由 tensor-layout fixture 或静态路由测试替代。Engram SSD 分页不在
+此迁移门槛内，因为旧 VLM 路径没有已确认的 Engram 支持。
 
 ## 参考
 

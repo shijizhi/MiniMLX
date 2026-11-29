@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Numerically compare fused Q/K RMSNorm+GDN decode with mlx-vlm reference."""
+"""Compare fused Q/K RMSNorm+GDN decode with the locked MLX-LM contract."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ def main() -> int:
     args = parser.parse_args()
 
     import mlx.core as mx
-    from mlx_vlm.models.qwen3_5 import gated_delta
+    from mlx_lm.layers import recurrent
     from minimlx_runtime.kernels.gdn_decode import (
         gated_delta_decode_precomputed_gates_fused_qk_norm,
         gated_delta_decode_precomputed_gates,
@@ -51,17 +51,29 @@ def main() -> int:
         A_log = mx.log(mx.random.uniform(shape=(value_heads,), low=0.5, high=16.0))
         dt_bias = mx.random.normal((value_heads,), dtype=dtype)
 
+        rms_eps = 1e-6 / key_dim
         q_ref, k_ref = (
-            (key_dim ** -0.5) ** 2 * mx.fast.rms_norm(q_raw, None, 1e-6),
-            (key_dim ** -0.5) * mx.fast.rms_norm(k_raw, None, 1e-6),
+            (key_dim ** -0.5) ** 2
+            * mx.fast.rms_norm(q_raw, None, rms_eps),
+            (key_dim ** -0.5)
+            * mx.fast.rms_norm(k_raw, None, rms_eps),
         )
         q_norm_metal, k_norm_metal, q_metal, k_metal = gated_delta_qk_rms_norm(q_raw, k_raw)
         if q_norm_metal is None:
             print("ERROR: Q/K norm diagnostic kernel rejected the test shape", flush=True)
             return 2
-        g, beta = gated_delta._compute_g_beta(A_log, a, b, dt_bias)
-        ref_y, ref_state = gated_delta.gated_delta_kernel(
-            q_ref, k_ref, v, g, beta, ref_state
+        g = recurrent.compute_g(A_log, a, dt_bias)
+        beta = mx.sigmoid(b)
+        ref_y, ref_state = recurrent.gated_delta_update(
+            q_ref,
+            k_ref,
+            v,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            ref_state,
+            use_kernel=True,
         )
         control_y, control_state = gated_delta_decode_precomputed_gates(
             q_ref, k_ref, v, g, beta, control_state
@@ -73,8 +85,8 @@ def main() -> int:
             print("ERROR: fused Metal kernel rejected the test shape", flush=True)
             return 2
         fused_y, fused_state = fused
-        q_norm_ref = mx.fast.rms_norm(q_raw, None, 1e-6)
-        k_norm_ref = mx.fast.rms_norm(k_raw, None, 1e-6)
+        q_norm_ref = mx.fast.rms_norm(q_raw, None, rms_eps)
+        k_norm_ref = mx.fast.rms_norm(k_raw, None, rms_eps)
         inv_scale = key_dim ** -0.5
         k_scaled_bf16 = mx.array(inv_scale, dtype=dtype) * k_norm_ref
         k_scaled_f32 = mx.array(inv_scale, dtype=mx.float32) * k_norm_ref
@@ -98,7 +110,8 @@ def main() -> int:
         max_control_y_error = max(max_control_y_error, control_y_error)
         max_control_state_error = max(max_control_state_error, control_state_error)
         print(
-            f"step={step + 1} fused_output_abs={y_error:.8g} fused_state_abs={state_error:.8g} "
+            f"step={step + 1} rms_eps={rms_eps:.8g} "
+            f"fused_output_abs={y_error:.8g} fused_state_abs={state_error:.8g} "
             f"same_norm_output_abs={control_y_error:.8g} "
             f"same_norm_state_abs={control_state_error:.8g} "
             f"q_rms_abs={q_rms_error:.8g} k_rms_abs={k_rms_error:.8g} "

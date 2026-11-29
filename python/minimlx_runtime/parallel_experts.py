@@ -1,4 +1,9 @@
-"""Bounded parallel expert reads for mlx-vlm's paged Qwen4 model."""
+"""Bounded parallel reads for MiniMLX paged expert layers.
+
+The installed layer class is discovered from the loaded model.  MiniMLX only
+requires the small offload-layer contract used below; it does not depend on
+which upstream package originally supplied that class.
+"""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -142,39 +147,79 @@ class ParallelExpertReads:
 
 
 def install_parallel_expert_reads(model, *, exact_rows=False):
-    from mlx_vlm.models.switch_layers import OffloadedSwitchGLU
-
     controller = ParallelExpertReads(model.moe_offload_store)
+    original_types = []
+    parallel_types = {}
 
-    class ParallelSwitchGLU(OffloadedSwitchGLU):
-        def __call__(self, x, indices):
-            return controller.run(self, x, indices, OffloadedSwitchGLU.__call__)
+    def is_paged_switch_glu(module):
+        cls = type(module)
+        return (
+            cls.__name__ == "OffloadedSwitchGLU"
+            and callable(getattr(cls, "__call__", None))
+            and callable(getattr(cls, "_proj", None))
+            and hasattr(module, "layer_id")
+        )
 
-        def _proj(self, x, weight, scales, biases, quant):
-            # The offload implementation groups all rows routed to one expert.
-            # M>1 quantized_matmul uses different reductions from the M=1
-            # decode kernel, so keep the expert fetch shared but replay each
-            # projection with the single-row arithmetic during verification.
-            if (exact_rows or _exact_expert_rows.get()) and x.ndim == 2 and x.shape[0] > 1:
-                import mlx.core as mx
-                parent = super()._proj
-                return mx.concatenate([
-                    parent(x[i:i + 1], weight, scales, biases, quant)
-                    for i in range(x.shape[0])
-                ], axis=0)
-            return super()._proj(x, weight, scales, biases, quant)
+    def make_parallel_type(base_type):
+        class ParallelSwitchGLU(base_type):
+            def __call__(self, x, indices):
+                return controller.run(self, x, indices, base_type.__call__)
 
-    changed = []
+            def _proj(self, x, weight, scales, biases, quant):
+                # The offload implementation groups rows routed to one
+                # expert. M>1 can use different quantized reductions
+                # than decode, so replay one row at a time when exact
+                # speculative verification is requested.
+                if (
+                    (exact_rows or _exact_expert_rows.get())
+                    and x.ndim == 2
+                    and x.shape[0] > 1
+                ):
+                    import mlx.core as mx
+
+                    parent = super()._proj
+                    return mx.concatenate(
+                        [
+                            parent(x[i : i + 1], weight, scales, biases, quant)
+                            for i in range(x.shape[0])
+                        ],
+                        axis=0,
+                    )
+                return super()._proj(x, weight, scales, biases, quant)
+
+        return ParallelSwitchGLU
+
     try:
         for _, module in model.named_modules():
-            if type(module) is OffloadedSwitchGLU:
-                object.__setattr__(module, "__class__", ParallelSwitchGLU)
-                changed.append(module)
-        if not changed:
+            base_type = type(module)
+            if not is_paged_switch_glu(module):
+                continue
+            parallel_type = parallel_types.get(base_type)
+            if parallel_type is None:
+                parallel_type = make_parallel_type(base_type)
+                parallel_types[base_type] = parallel_type
+            object.__setattr__(module, "__class__", parallel_type)
+            original_types.append((module, base_type))
+        if not original_types:
             raise RuntimeError("No compatible paged expert layers found")
     except BaseException:
-        for module in changed:
-            object.__setattr__(module, "__class__", OffloadedSwitchGLU)
+        for module, base_type in original_types:
+            object.__setattr__(module, "__class__", base_type)
         controller.close()
         raise
+
+    # Restoration is part of the pager lifecycle, just like closing the
+    # parallel read pool. Keep it idempotent for unload/error cleanup paths.
+    original_close = controller.close
+    restored = False
+
+    def close_and_restore():
+        nonlocal restored
+        if not restored:
+            for module, base_type in original_types:
+                object.__setattr__(module, "__class__", base_type)
+            restored = True
+        original_close()
+
+    controller.close = close_and_restore
     return controller

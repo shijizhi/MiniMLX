@@ -40,11 +40,12 @@ import time
 from collections import Counter, namedtuple
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
+from typing import Callable
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-from mlx_lm.models.switch_layers import (
+from mlx_lm.layers.moe import (
     SwitchGLU,
     _gather_sort,
     _scatter_unsort,
@@ -121,7 +122,11 @@ class CheckpointExpertStore:
         self._specs: dict[str, tuple[Path, str, tuple[int, ...], int]] = {}
         self._fds: dict[Path, int] = {}
         model_path = Path(model_path)
-        for shard in sorted(model_path.glob("*.safetensors")):
+        shard_paths = list(model_path.glob("*.safetensors"))
+        shard_paths.extend((model_path / "experts").glob("*.safetensors"))
+        for shard in sorted(shard_paths):
+            if shard.is_symlink() or not shard.is_file():
+                continue
             with open(shard, "rb") as f:
                 header_len = struct.unpack("<Q", f.read(8))[0]
                 header = json.loads(f.read(header_len))
@@ -141,11 +146,15 @@ class CheckpointExpertStore:
             self._fds[shard] = os.open(shard, os.O_RDONLY)
 
     def __del__(self):
+        self.close()
+
+    def close(self) -> None:
         for fd in self._fds.values():
             try:
                 os.close(fd)
             except Exception:
                 pass
+        self._fds.clear()
 
     def __bool__(self) -> bool:
         return bool(self._specs)
@@ -921,10 +930,9 @@ def _is_mtp_path(path: str) -> bool:
 
 
 def _is_stock_switch_glu(obj) -> bool:
-    # mlx-lm and mlx-vlm each define their own SwitchGLU class; match by
-    # name + shape of the contract, not identity, so the VLM-served path
-    # (the default for Gemma 4 checkpoints) is covered. OffloadSwitchGLU
-    # has a different name, so re-wrapping is naturally excluded.
+    # Match the upstream SwitchGLU contract structurally rather than by
+    # class identity, so supported MLX-LM revisions can move the class without
+    # breaking paging. OffloadSwitchGLU has a different name and is excluded.
     # The GLM DSA package's SwitchGLU (fused gate/up, native weighted sum)
     # has its own adapter; see omlx.patches.glm_moe_dsa.moe_offload. The
     # DeepSeek V4 package's SwitchGLU (native block/pair kernels), shared by
@@ -968,17 +976,6 @@ def _iter_switch_glus(model):
                 yield from walk(obj, i, v, f"{path}.{i}")
 
     yield from walk(None, None, model, "")
-
-
-def _qwen35_checkpoint_prefix(store, path):
-    # Qwen's loader adds language_model. to text-only checkpoint keys.
-    if path.startswith("language_model.model.layers.") and not store.has(
-        path + ".gate_proj.weight"
-    ):
-        flat = path.removeprefix("language_model.")
-        if store.has(flat + ".gate_proj.weight"):
-            return flat
-    return path
 
 
 def _resolve_store_view(
@@ -1053,6 +1050,7 @@ def apply_moe_expert_offload(
     resident_fraction: float = 0.25,
     *,
     mtp_resident: bool = False,
+    checkpoint_path_resolver: Callable[[str], str] | None = None,
 ) -> int:
     """Replace covered SwitchGLU instances with offloaded ones.
 
@@ -1081,18 +1079,27 @@ def apply_moe_expert_offload(
         logger.warning("moe expert offload: no safetensors under %s", model_dir)
         return 0
 
-    # GLM DSA blocks have their own adapter (fused gate/up, native weighted
-    # sum); it shares this store format and the same wrap-before-materialize
-    # contract, so the engine sees one count. DeepSeek V4 / glm5_next blocks
-    # (native block kernels, split projections) follow the same pattern; see
-    # omlx.patches.deepseek_v4.moe_offload.
-    from .glm_moe_dsa.moe_offload import apply_glm_moe_expert_offload
+    # These specialized adapters are optional extensions in some deployments.
+    # They are not part of the MiniMLX runtime package; importing them
+    # unconditionally made the core MLX-LM pager fail before it could inspect a
+    # stock SwitchGLU model. In particular, MLX-LM's DeepSeek V4.1 text model
+    # uses the stock SwitchGLU contract and should reach the generic path below.
+    from ..optional_adapter import run_optional_adapter
 
-    wrapped = apply_glm_moe_expert_offload(model, model_dir, resident_fraction)
-    from .deepseek_v4.moe_offload import apply_deepseek_v4_moe_expert_offload
-
-    wrapped += apply_deepseek_v4_moe_expert_offload(
-        model, model_dir, resident_fraction, mtp_resident=mtp_resident
+    wrapped = run_optional_adapter(
+        "glm_moe_dsa.moe_offload",
+        "apply_glm_moe_expert_offload",
+        model,
+        model_dir,
+        resident_fraction,
+    )
+    wrapped += run_optional_adapter(
+        "deepseek_v4.moe_offload",
+        "apply_deepseek_v4_moe_expert_offload",
+        model,
+        model_dir,
+        resident_fraction,
+        mtp_resident=mtp_resident,
     )
     total_bytes = resident_bytes = 0
     staging_sizes = {}
@@ -1109,9 +1116,15 @@ def apply_moe_expert_offload(
             # it as resident (estimate_offload_admission_bytes mtp_resident).
             logger.info("moe expert offload: keeping MTP head resident: %s", path)
             continue
-        checkpoint_path = (
-            _qwen35_checkpoint_prefix(store, path) if kind == "qwen3_5_moe" else path
-        )
+        if checkpoint_path_resolver is not None:
+            checkpoint_path = checkpoint_path_resolver(path)
+        else:
+            if kind == "qwen3_5_moe":
+                from ..qwen35_paging import qwen35_expert_checkpoint_prefix
+
+                checkpoint_path = qwen35_expert_checkpoint_prefix(store, path)
+            else:
+                checkpoint_path = path
         view, reason = _resolve_store_view(glu, store, checkpoint_path)
         if view is None:
             logger.info("moe expert offload: skipping %s (%s)", path, reason)
@@ -1181,112 +1194,15 @@ def estimate_offload_admission_bytes(
     *,
     mtp_resident: bool = False,
 ) -> int:
-    """Admission-time size estimate with offload active.
+    """MLX-runtime compatibility wrapper around the pure checkpoint estimator."""
+    from ..moe_offload_planner import estimate_offload_admission_bytes as estimate
 
-    Derived from the same structural rules ``apply_moe_expert_offload``
-    enforces, so the estimate cannot promise savings the wrapper will not
-    deliver: a container counts only when all three ``{gate,up,down}_proj``
-    projections are present *with quantization scales* (unquantized
-    checkpoints wrap nothing) in a supported layout — stacked 3-D tensors
-    or per-expert ``.experts.<n>.<proj>.<field>`` names. Renamed layouts
-    (Mixtral-style ``w1/w2/w3``) match neither and discount nothing. Each
-    layer's savings honor the runtime's routing-aware capacity floor:
-    ``capacity = min(E, max(8, top_k, round(E * fraction)))``, so tiny fractions
-    do not under-report the resident share. Falls back to ``full_size`` on
-    any failure — admission must never get more permissive by accident.
-    """
-    try:
-        model_dir = _resolve_model_dir(model_path)
-        if model_dir is None:
-            return full_size
-        minimum = _minimum_experts(model_dir)
-        config_path = Path(model_dir) / "config.json"
-        if config_path.exists():
-            kind = json.loads(config_path.read_text()).get("model_type", "")
-            if kind == "deepseek_v41":
-                # V4.1 admission is owned by its own adapter's estimator.
-                return full_size
-            if kind == "qwen3_5_moe":
-                from .moe_offload_compat import moe_offload_compatibility
-
-                if not moe_offload_compatibility(model_dir)[0]:
-                    return full_size
-        # stacked: container -> {"bytes", "fields": {(proj, field)}, "e": set}
-        # per-expert: container -> {"bytes", "per_e": {idx: {(proj, field)}}}
-        # Field completeness is tracked PER EXPERT, not container-wide: the
-        # wrapper verifies every expert's tensors, so one complete expert
-        # must not vouch for 31 incomplete ones (reported: 1 complete + 31
-        # gate-only experts estimated 972,736 from 1,000,000 while zero
-        # modules wrapped).
-        stacked: dict[str, dict] = {}
-        per_expert: dict[str, dict] = {}
-        nvfp4: set[str] = set()
-
-        for shard in sorted(Path(model_dir).glob("*.safetensors")):
-            with open(shard, "rb") as f:
-                header_len = struct.unpack("<Q", f.read(8))[0]
-                header = json.loads(f.read(header_len))
-            for name, spec in header.items():
-                if name == "__metadata__":
-                    continue
-                if mtp_resident and _is_mtp_path(name):
-                    # The draft head stays resident (glm5_next / qwen4_exp
-                    # Lightning MTP + offload): its slab must not be discounted
-                    # here, or admission overcommits by exactly the bytes the
-                    # adapter refuses to offload.
-                    continue
-                b0, b1 = spec["data_offsets"]
-                m = _PER_EXPERT_PROJ_RE.match(name)
-                if m:
-                    b = per_expert.setdefault(
-                        m.group("parent"), {"bytes": 0, "per_e": {}}
-                    )
-                    b["bytes"] += b1 - b0
-                    b["per_e"].setdefault(int(m.group("idx")), set()).add(
-                        (m.group("proj"), m.group("field"))
-                    )
-                    continue
-                shape = spec.get("shape", ())
-                if name.endswith(".global_scale"):
-                    # NVFP4 experts stay resident (see _resolve_store_view).
-                    nvfp4.add(name.rsplit(".", 2)[0])
-                elif len(shape) == 3:
-                    parts = name.rsplit(".", 2)
-                    if len(parts) == 3 and parts[1] in _PROJS and parts[2] in (
-                        "weight", "scales", "biases"
-                    ):
-                        b = stacked.setdefault(
-                            parts[0], {"bytes": 0, "fields": set(), "e": set()}
-                        )
-                        b["bytes"] += b1 - b0
-                        b["fields"].add((parts[1], parts[2]))
-                        b["e"].add(int(shape[0]))
-
-        required = {(p, f) for p in _PROJS for f in ("weight", "scales")}
-        saved = 0.0
-        for container, b in stacked.items():
-            if not required <= b["fields"] or container in nvfp4:
-                continue  # unquantized, partial or NVFP4: wraps nothing
-            if len(b["e"]) != 1:  # projections disagree on E
-                continue
-            n = next(iter(b["e"]))
-            if n <= 0:
-                continue
-            capacity = min(n, max(minimum, round(n * resident_fraction)))
-            saved += b["bytes"] * (1.0 - capacity / n)
-        for b in per_expert.values():
-            per_e = b["per_e"]
-            if not per_e or any(not required <= s for s in per_e.values()):
-                continue  # any incomplete expert: the wrapper rejects the layer
-            n = len(per_e)
-            capacity = min(n, max(minimum, round(n * resident_fraction)))
-            saved += b["bytes"] * (1.0 - capacity / n)
-        if saved <= 0:
-            return full_size
-        return full_size - int(saved)
-    except Exception:
-        logger.debug("offload admission estimate failed", exc_info=True)
-        return full_size
+    return estimate(
+        model_path,
+        full_size,
+        resident_fraction,
+        mtp_resident=mtp_resident,
+    )
 
 
 def materialize_offload_state(model) -> int:
@@ -1296,8 +1212,8 @@ def materialize_offload_state(model) -> int:
     attributes, so the engine's ``materialize_lazy_state`` walk never reaches
     them. Left lazy, they stay bound to the loader thread's stream and the
     first request from another thread dies with ``RuntimeError: There is no
-    Stream(gpu, N) in current thread``. Reproduced live on a 24GB M5 Pro the
-    moment the VLM path ran with offload enabled. Call this right after
+    Stream(gpu, N) in current thread``. Reproduced live on a 24GB M5 Pro during
+    GPU inference with offload enabled. Call this right after
     ``apply_moe_expert_offload``; returns the number of layers materialized.
     """
     caches = moe_offload_caches(model)
@@ -1330,6 +1246,18 @@ def moe_offload_caches(model) -> list:
         elif isinstance(obj, (list, tuple)):
             stack.extend(obj)
     return caches
+
+
+def release_moe_offload_stores(model) -> int:
+    """Close raw checkpoint descriptors owned by the model's paging caches."""
+    stores = {}
+    for cache in moe_offload_caches(model):
+        store = getattr(getattr(cache, "disk", None), "_store", None)
+        if store is not None:
+            stores[id(store)] = store
+    for store in stores.values():
+        store.close()
+    return len(stores)
 
 
 def release_moe_offload_slots(caches) -> int:
@@ -1369,6 +1297,7 @@ __all__ = [
     "materialize_offload_state",
     "moe_offload_caches",
     "moe_offload_stats",
+    "release_moe_offload_stores",
     "release_moe_offload_slots",
     "restore_moe_offload_slots",
 ]

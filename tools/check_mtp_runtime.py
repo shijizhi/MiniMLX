@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast, non-loading probe for the optional Qwen3.5 MTP runtime stack."""
+"""Fast, non-loading probe for MiniMLX's Qwen3.5 MTP runtime stack."""
 
 from __future__ import annotations
 
@@ -19,49 +19,36 @@ def package_version(name: str) -> str:
 
 def main() -> int:
     print("MiniMLX Qwen3.5 MTP runtime probe")
-    for package in ("mlx", "mlx-lm", "mlx-vlm", "transformers"):
+    for package in ("mlx", "mlx-lm", "transformers"):
         print(f"package.{package}={package_version(package)}")
 
     try:
         import mlx.core as mx
 
         print(f"metal_available={mx.metal.is_available()}")
-        from mlx_vlm.speculative.drafters import load_drafter
-        from mlx_vlm.speculative.mtp import _buffer_mtp_target_cache, _mtp_rounds
-        from mlx_vlm.models.qwen3_5.language import LanguageModel
-        from mlx_vlm.utils import get_model_and_args, load_config
+        from minimlx_runtime.qwen35_mtp_drafter import (
+            Qwen35MTPDraftModel,
+            load_qwen35_mtp_drafter,
+        )
+        from minimlx_runtime.qwen35_mtp_target import (
+            Qwen35MLXMTPTransaction,
+            Qwen35MLXMTPTarget,
+        )
     except Exception as exc:
         print(f"probe=FAIL error={type(exc).__name__}: {exc}")
         return 2
 
     print("mtp_drafter_loader=available")
-    print(f"load_drafter_signature={inspect.signature(load_drafter)}")
-    print(f"mtp_rounds_signature={inspect.signature(_mtp_rounds)}")
-    target_methods = (
-        "speculative_verify_hidden",
-        "speculative_verify_logits",
-        "speculative_logits_from_hidden",
-        "rollback_speculative_cache",
-        "make_cache",
-    )
-    available_methods = [
-        name for name in target_methods if callable(getattr(LanguageModel, name, None))
-    ]
-    print(f"target_methods={','.join(available_methods)}")
-    print(f"target_speculation_cache={hasattr(LanguageModel, 'make_cache')}")
+    print(f"load_qwen35_mtp_signature={inspect.signature(load_qwen35_mtp_drafter)}")
+    print(f"drafter_methods={','.join(name for name in ('reset', 'draft_block', 'accept_verified_tokens', 'make_cache') if callable(getattr(Qwen35MTPDraftModel, name, None)))}")
+    print(f"target_methods={','.join(name for name in ('speculative_verify_hidden', 'speculative_logits_from_hidden', 'make_cache') if callable(getattr(Qwen35MLXMTPTarget, name, None)))}")
+    print(f"cache_transaction_methods={','.join(name for name in ('record_position', 'commit', 'abort') if callable(getattr(Qwen35MLXMTPTransaction, name, None)))}")
 
     if len(sys.argv) > 1:
         model_dir = Path(sys.argv[1]).expanduser()
-        config = load_config(model_dir)
-        model_class, model_type = get_model_and_args(
-            config=config, model_path=model_dir
-        )
+        config = json.loads((model_dir / "config.json").read_text())
         print(f"target_model_dir={model_dir}")
-        print(f"target_model_type={model_type}")
-        print(f"target_model_class={model_class.__name__}")
         print(f"target_architectures={json.dumps(config.get('architectures', []))}")
-
-    print(f"buffer_helper={callable(_buffer_mtp_target_cache)}")
     print("probe=PASS (no weights loaded)")
     return 0
 

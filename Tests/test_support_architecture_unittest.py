@@ -132,7 +132,7 @@ class SupportArchitectureTests(unittest.TestCase):
         self.assertEqual(events[-1]["event"], "done")
 
     def test_failed_mtp_cleanup_synchronizes_resets_and_drops_request_caches(self):
-        from minimlx_runtime.adapters.qwen35 import _cleanup_failed_mtp_request
+        from minimlx_runtime.adapters.qwen35_mtp import _cleanup_failed_mtp_request
 
         events = []
 
@@ -166,10 +166,8 @@ class SupportArchitectureTests(unittest.TestCase):
         self.assertEqual(target_cache, [])
         self.assertEqual(shared_kv, {})
 
-    def test_generic_vlm_provider_routes_unrelated_architectures_and_keeps_qwen35_priority(self):
-        from minimlx_runtime.adapters.mlx_vlm import MLXVLMAdapter
+    def test_unregistered_vlm_architectures_do_not_use_legacy_fallback(self):
         from minimlx_runtime.adapters.qwen35 import Qwen35Adapter
-        from minimlx_runtime.registry import ModelRegistry
 
         components = (
             ArtifactComponent("tokenizer", ComponentKind.TOKENIZER, "tokenizer.json"),
@@ -177,7 +175,7 @@ class SupportArchitectureTests(unittest.TestCase):
             ArtifactComponent("processor", ComponentKind.PROCESSOR, "preprocessor_config.json"),
             ArtifactComponent("vision", ComponentKind.VISION_ENCODER, "model.safetensors"),
         )
-        environment = RuntimeEnvironment(backends=frozenset({"mlx-vlm"}))
+        environment = RuntimeEnvironment(backends=frozenset({"mlx-lm", "mlx-vlm"}))
         resolver = CapabilityResolver(builtin_provider_registry())
         image_request = InferenceRequest(
             ModelTask.GENERATION,
@@ -185,7 +183,6 @@ class SupportArchitectureTests(unittest.TestCase):
                                     ContentPart(Modality.IMAGE, uri="file:///fixture.png"))),),
         )
         for model_type, architecture in (
-            ("qwen2_5_vl", "Qwen2_5_VLForConditionalGeneration"),
             ("llava", "LlavaForConditionalGeneration"),
             ("gemma4", "Gemma4ForConditionalGeneration"),
         ):
@@ -202,15 +199,26 @@ class SupportArchitectureTests(unittest.TestCase):
                     ),
                 )
                 decision, plan = resolver.resolve(model, image_request, environment)
-                self.assertEqual(decision.status, SupportStatus.SUPPORTED)
-                self.assertEqual(plan.task_adapter, "mlx-vlm-generation")
-                self.assertEqual(plan.family_adapter, "mlx-vlm-generation")
-                self.assertEqual(plan.backend_adapter, "mlx-vlm-runtime")
-                self.assertTrue(MLXVLMAdapter.can_load(model))
-                self.assertEqual(
-                    ModelRegistry([Qwen35Adapter(), MLXVLMAdapter()]).resolve(model).name,
-                    "mlx-vlm-model",
-                )
+                self.assertEqual(decision.status, SupportStatus.UNSUPPORTED)
+
+        qwen25 = descriptor(
+            model_type="qwen2_5_vl",
+            architecture="Qwen2_5_VLForConditionalGeneration",
+            components=components,
+            metadata={"has_vision": True},
+            profile=CapabilityProfile(
+                tasks=frozenset({ModelTask.GENERATION}),
+                input_modalities=frozenset({Modality.TEXT, Modality.IMAGE}),
+                output_modalities=frozenset({Modality.TEXT}),
+            ),
+        )
+        qwen25_decision, qwen25_plan = resolver.resolve(
+            qwen25, image_request, environment
+        )
+        self.assertEqual(qwen25_decision.status, SupportStatus.SUPPORTED)
+        self.assertEqual(qwen25_plan.task_adapter, "qwen25-mlx-lm-vision")
+        self.assertEqual(qwen25_plan.family_adapter, "qwen25-mlx-lm-vision")
+        self.assertEqual(qwen25_plan.backend_adapter, "qwen25-mlx-lm-runtime")
 
         qwen35 = descriptor(
             model_type="qwen3_5", architecture="Qwen3_5ForConditionalGeneration",
@@ -223,15 +231,18 @@ class SupportArchitectureTests(unittest.TestCase):
         )
         decision, plan = resolver.resolve(qwen35, image_request, environment)
         self.assertEqual(decision.status, SupportStatus.SUPPORTED)
-        self.assertEqual(plan.family_adapter, "qwen35-vlm")
-        self.assertEqual(plan.backend_adapter, "qwen35-vlm")
+        self.assertEqual(plan.family_adapter, "qwen35-minimlx-vision")
+        self.assertEqual(plan.backend_adapter, "qwen35-minimlx-vision-runtime")
 
-    def test_qwen35_and_generic_vlm_share_loader_base_and_image_validation(self):
-        from minimlx_runtime.adapters.mlx_vlm import MLXVLMAdapter
+    def test_qwen35_vision_backend_is_composed_without_vlm_inheritance(self):
         from minimlx_runtime.adapters.qwen35 import Qwen35Adapter
+        from minimlx_runtime.adapters.qwen35_vision_backend import Qwen35VisionBackend
+        from minimlx_runtime.media import image_input
 
-        self.assertTrue(issubclass(Qwen35Adapter, MLXVLMAdapter))
-        self.assertIs(Qwen35Adapter._image_input, MLXVLMAdapter._image_input)
+        adapter = Qwen35Adapter()
+        self.assertFalse(hasattr(adapter, "_vlm_enabled"))
+        self.assertTrue(hasattr(adapter, "_multimodal_enabled"))
+        self.assertIs(Qwen35VisionBackend._image_input, image_input)
 
     def test_qwen35_optimization_algorithms_are_owned_by_overlay(self):
         from minimlx_runtime.adapters.qwen35 import Qwen35Adapter
@@ -250,92 +261,37 @@ class SupportArchitectureTests(unittest.TestCase):
         self.assertIs(overlay.model, host.model)
         self.assertTrue(host._greedy_skip_logsumexp)
 
-    def test_qwen35_vision_cache_is_a_hook_on_shared_generation_path(self):
-        from unittest.mock import patch
-        from minimlx_runtime.adapters.qwen35 import Qwen35Adapter
+    def test_shared_prefix_cache_is_opt_in_and_uses_minimlx_cache(self):
+        from unittest.mock import Mock, patch
+        from tools.legacy_vlm_adapter import MLXVLMAdapter
 
-        seen = {}
         cache = object()
-        image = object()
-
-        class InputIds:
-            shape = (1, 2)
-
-            def reshape(self, *_shape):
-                return self
-
-            def tolist(self):
-                return [10, 11]
-
-        def fake_generate(_model, _processor, _prompt, **kwargs):
-            seen.update(kwargs)
-            return types.SimpleNamespace(
-                text="ok", token_ids=[12], generation_tokens=1,
-                prompt_tokens=2, prompt_tps=10.0, generation_tps=5.0,
-            )
-
-        fake_generate_module = types.ModuleType("mlx_vlm.generate")
-        fake_generate_module.PromptCacheState = type("PromptCacheState", (), {})
-        fake_generate_module.generate = fake_generate
-        adapter = Qwen35Adapter()
-        adapter.model = object()
-        adapter.processor = object()
-        adapter._vlm_enabled = True
-        adapter._vision_feature_cache = cache
-        adapter._apc_manager = cache
-        adapter._prepare = lambda _messages, _parts: (
-            "prompt", [image], InputIds(), None, None, {"image_grid_thw": object()}
-        )
-        with patch.dict(sys.modules, {"mlx_vlm.generate": fake_generate_module}):
-            result = adapter.generate_multimodal([], [image], max_tokens=1)
-
-        self.assertEqual(result[:3], ([10, 11], [12], "ok"))
-        self.assertIs(seen["vision_cache"], cache)
-        self.assertIs(seen["apc_manager"], cache)
-        self.assertEqual(seen["_image_key"], [image])
-
-    def test_shared_vlm_apc_is_opt_in_and_memory_only(self):
-        from unittest.mock import patch
-        from minimlx_runtime.adapters.mlx_vlm import MLXVLMAdapter
-
-        seen = {}
-        manager = object()
-        apc_module = types.ModuleType("mlx_vlm.apc")
-
-        def from_env(**kwargs):
-            seen.update(kwargs)
-            return manager
-
-        apc_module.from_env = from_env
         descriptor = types.SimpleNamespace(model_dir="/models/example-vlm")
-        with patch.dict(os.environ, {"MINIMLX_ENABLE_VLM_APC": "0"}, clear=False):
-            self.assertIsNone(MLXVLMAdapter._create_apc_manager(descriptor))
+        adapter = MLXVLMAdapter()
+        adapter.model = types.SimpleNamespace(language_model=object())
+        with patch.dict(os.environ, {"MINIMLX_ENABLE_PREFIX_APC": "0"}, clear=False):
+            self.assertIsNone(adapter._create_shared_prefix_cache(descriptor))
         with patch.dict(
             os.environ,
             {
-                "MINIMLX_ENABLE_VLM_APC": "1",
-                "MINIMLX_VLM_APC_MEMORY_GB": "0.75",
+                "MINIMLX_ENABLE_PREFIX_APC": "1",
+                "MINIMLX_PREFIX_APC_MEMORY_GB": "0.75",
             },
             clear=False,
-        ), patch.dict(sys.modules, {"mlx_vlm.apc": apc_module}):
-            self.assertIs(MLXVLMAdapter._create_apc_manager(descriptor), manager)
+        ):
+            prompt_cache = types.ModuleType("minimlx_runtime.prompt_cache")
+            prompt_cache.PrefixCache = Mock(return_value=cache)
+            with patch.dict(sys.modules, {"minimlx_runtime.prompt_cache": prompt_cache}):
+                self.assertIs(adapter._create_shared_prefix_cache(descriptor), cache)
+        factory = prompt_cache.PrefixCache
+        factory.assert_called_once_with(adapter.model.language_model, 750_000_000)
 
-        self.assertTrue(seen["overrides"]["enabled"])
-        self.assertFalse(seen["overrides"]["disk_enabled"])
-        self.assertEqual(seen["overrides"]["memory_max_gb"], 0.75)
-        self.assertTrue(seen["model_namespace"].startswith("minimlx-"))
-
-    def test_shared_vlm_apc_reads_upstream_lookup_counter_names(self):
-        from minimlx_runtime.adapters.mlx_vlm import MLXVLMAdapter
+    def test_shared_prefix_cache_exposes_minimlx_counters(self):
+        from tools.legacy_vlm_adapter import MLXVLMAdapter
 
         adapter = MLXVLMAdapter()
-        adapter._apc_manager = types.SimpleNamespace(
-            stats_snapshot=lambda: {
-                "lookups_hit": 1,
-                "lookups_miss": 1,
-                "matched_tokens": 2159,
-                "resident_bytes": 583598080,
-            }
+        adapter._shared_prefix_cache = types.SimpleNamespace(
+            stats=lambda: (1, 1, 2, 583598080)
         )
 
         self.assertEqual(
@@ -343,13 +299,13 @@ class SupportArchitectureTests(unittest.TestCase):
             {
                 "prefix_cache_hits": 1,
                 "prefix_cache_misses": 1,
-                "prefix_cache_matched_tokens": 2159,
+                "prefix_cache_stores": 2,
                 "prefix_cache_resident_bytes": 583598080,
             },
         )
 
-    def test_generic_vlm_route_reports_missing_artifacts_instead_of_unknown_family(self):
-        from minimlx_runtime.adapters.mlx_vlm import MLXVLMAdapter
+    def test_unregistered_vlm_route_reports_unsupported(self):
+        from tools.legacy_vlm_adapter import MLXVLMAdapter
         from minimlx_runtime.registry import ModelRegistry
 
         model = descriptor(
@@ -376,7 +332,7 @@ class SupportArchitectureTests(unittest.TestCase):
             ),
             RuntimeEnvironment(backends=frozenset({"mlx-vlm"})),
         )
-        self.assertEqual(decision.status, SupportStatus.MISSING_COMPONENT)
+        self.assertEqual(decision.status, SupportStatus.UNSUPPORTED)
 
     def test_standard_text_adapter_and_provider_route_supports_qwen2(self):
         from minimlx_runtime.registry import ModelRegistry
@@ -538,10 +494,8 @@ class SupportArchitectureTests(unittest.TestCase):
                 image_decision, image_plan = resolver.resolve(model, image_request, environment)
                 self.assertEqual(text_decision.status, SupportStatus.SUPPORTED)
                 self.assertEqual(stream_decision.status, SupportStatus.SUPPORTED)
-                # Qwen3.5 checkpoints advertise vision metadata, but a
-                # text-only request must stay on the lighter mlx-lm lane.
-                # The VLM provider is reserved for requests that actually
-                # contain image/video input.
+                # Text stays on its dedicated MLX-LM provider so DFlash
+                # remains independent from the media MTP route.
                 self.assertEqual(text_plan.family_adapter, "qwen35-mlx-lm")
                 self.assertEqual(stream_plan.family_adapter, text_plan.family_adapter)
                 self.assertEqual(stream_plan.backend_adapter, text_plan.backend_adapter)
@@ -551,8 +505,8 @@ class SupportArchitectureTests(unittest.TestCase):
                     ("qwen35-performance-overlay",),
                 )
                 self.assertEqual(image_decision.status, SupportStatus.SUPPORTED)
-                self.assertEqual(image_plan.family_adapter, "qwen35-vlm")
-                self.assertEqual(image_plan.baseline_provider, "mlx-vlm-generation")
+                self.assertEqual(image_plan.family_adapter, "qwen35-minimlx-vision")
+                self.assertEqual(image_plan.baseline_provider, "qwen35-mlx-lm")
                 self.assertEqual(
                     image_plan.optimization_providers,
                     ("qwen35-performance-overlay",),
@@ -571,7 +525,7 @@ class SupportArchitectureTests(unittest.TestCase):
                 )
                 self.assertFalse(baseline_only_plan.optimization_providers)
 
-    def test_qwen38_uses_generic_providers_and_is_excluded_from_qwen35_route(self):
+    def test_qwen38_27b_uses_qwen35_mlx_lm_vision_route(self):
         components = (
             ArtifactComponent("tokenizer", ComponentKind.TOKENIZER, "tokenizer.json"),
             ArtifactComponent("weights", ComponentKind.TEXT_WEIGHTS, "model.safetensors"),
@@ -586,33 +540,41 @@ class SupportArchitectureTests(unittest.TestCase):
             metadata={"repository_id": "mlx-community/Qwen3.8-27B-4bit"},
             support=CapabilityProfile(
                 tasks=frozenset({ModelTask.GENERATION}),
-                input_modalities=frozenset({Modality.TEXT, Modality.IMAGE}),
+                input_modalities=frozenset({Modality.TEXT, Modality.IMAGE, Modality.VIDEO}),
                 output_modalities=frozenset({Modality.TEXT}),
             ),
             components=components,
         )
         resolver = CapabilityResolver(builtin_provider_registry())
         environment = RuntimeEnvironment(
-            backends=frozenset({"mlx-lm", "mlx-vlm"})
+            backends=frozenset({"mlx-lm"})
         )
         text_decision, text_plan = resolver.resolve(model, text_request(), environment)
         image_request = InferenceRequest(
             ModelTask.GENERATION,
             (InputMessage("user", (ContentPart(Modality.IMAGE, uri="file:///fixture.png"),)),),
         )
+        video_request = InferenceRequest(
+            ModelTask.GENERATION,
+            (InputMessage("user", (ContentPart(Modality.VIDEO, uri="file:///fixture.mp4"),)),),
+        )
         image_decision, image_plan = resolver.resolve(model, image_request, environment)
+        video_decision, video_plan = resolver.resolve(model, video_request, environment)
 
         self.assertEqual(text_decision.status, SupportStatus.SUPPORTED)
-        self.assertEqual(text_plan.family_adapter, "mlx-lm-standard")
+        self.assertEqual(text_plan.family_adapter, "qwen35-mlx-lm")
         self.assertEqual(text_plan.baseline_provider, "mlx-lm-standard")
         self.assertFalse(text_plan.optimization_providers)
-        self.assertEqual(text_plan.backend_adapter, "mlx-lm-standard-runtime")
+        self.assertEqual(text_plan.backend_adapter, "qwen35-runtime")
         self.assertEqual(image_decision.status, SupportStatus.SUPPORTED)
-        self.assertEqual(image_plan.family_adapter, "mlx-vlm-generation")
-        self.assertEqual(image_plan.baseline_provider, "mlx-vlm-generation")
+        self.assertEqual(image_plan.family_adapter, "qwen35-minimlx-vision")
+        self.assertEqual(image_plan.baseline_provider, "qwen35-mlx-lm")
         self.assertFalse(image_plan.optimization_providers)
-        self.assertEqual(image_plan.backend_adapter, "mlx-vlm-runtime")
+        self.assertEqual(image_plan.backend_adapter, "qwen35-minimlx-vision-runtime")
         self.assertFalse(image_plan.accelerations)
+        self.assertEqual(video_decision.status, SupportStatus.SUPPORTED)
+        self.assertEqual(video_plan.family_adapter, "qwen35-minimlx-vision")
+        self.assertEqual(video_plan.backend_adapter, "qwen35-minimlx-vision-runtime")
 
     def test_qwen35_text_route_survives_missing_vision_processor(self):
         model = ModelDescriptor(
@@ -724,11 +686,11 @@ class SupportArchitectureTests(unittest.TestCase):
         decision, plan = CapabilityResolver(builtin_provider_registry()).resolve(
             model,
             request,
-            RuntimeEnvironment(backends=frozenset({"mlx-vlm"})),
+            RuntimeEnvironment(backends=frozenset({"mlx-lm", "mlx-vlm"})),
         )
         self.assertEqual(decision.status, SupportStatus.SUPPORTED)
-        self.assertEqual(plan.backend_adapter, "qwen35-vlm")
-        self.assertEqual(plan.task_adapter, "qwen35-vlm")
+        self.assertEqual(plan.backend_adapter, "qwen35-minimlx-vision-runtime")
+        self.assertEqual(plan.task_adapter, "qwen35-minimlx-vision")
         self.assertTrue(model.metadata["has_video"])
         self.assertEqual(
             set(plan.component_adapters),
@@ -746,12 +708,12 @@ class SupportArchitectureTests(unittest.TestCase):
         decision, video_plan = CapabilityResolver(builtin_provider_registry()).resolve(
             model,
             video_request,
-            RuntimeEnvironment(backends=frozenset({"mlx-vlm"})),
+            RuntimeEnvironment(backends=frozenset({"mlx-lm", "mlx-vlm"})),
         )
         self.assertEqual(decision.status, SupportStatus.SUPPORTED)
-        self.assertEqual(video_plan.backend_adapter, "qwen35-vlm")
+        self.assertEqual(video_plan.backend_adapter, "qwen35-minimlx-vision-runtime")
 
-    def test_qwen35_vision_request_reports_missing_vlm_dependency(self):
+    def test_qwen35_vision_request_uses_mlx_lm_without_vlm_dependency(self):
         model = ModelDescriptor(
             model_dir="/models/qwen-vl",
             model_type="qwen3_5",
@@ -773,11 +735,11 @@ class SupportArchitectureTests(unittest.TestCase):
             ModelTask.GENERATION,
             (InputMessage("user", (ContentPart(Modality.IMAGE, uri="file:///tmp/image.png"),)),),
         )
-        decision, _ = CapabilityResolver(builtin_provider_registry()).resolve(
-            model, request, RuntimeEnvironment()
+        decision, plan = CapabilityResolver(builtin_provider_registry()).resolve(
+            model, request, RuntimeEnvironment(backends=frozenset({"mlx-lm"}))
         )
-        self.assertEqual(decision.status, SupportStatus.DEPENDENCY_BLOCKED)
-        self.assertEqual(decision.missing_dependencies, ("mlx-vlm",))
+        self.assertEqual(decision.status, SupportStatus.SUPPORTED)
+        self.assertEqual(plan.backend_adapter, "qwen35-minimlx-vision-runtime")
 
     def test_importing_discovery_is_headless_and_qwen_discovery_has_provenance(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1954,13 +1916,202 @@ class SupportArchitectureTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"MINIMLX_MTP_DRAFT_MODEL": "/unresolved/env-draft"}),
             patch.object(adapter, "_load_mtp_backend", return_value=adapter) as mtp_loader,
+            patch.object(adapter, "_require_qwen35_mtp_memory"),
         ):
             self.assertIs(adapter.load(model, plan), adapter)
-        mtp_loader.assert_called_once_with(model, "/resolved/draft")
+        mtp_loader.assert_called_once_with(
+            model,
+            "/resolved/draft",
+            plan,
+            offload_decision=None,
+            offload_root=Path(model.model_dir).resolve(),
+        )
         self.assertIsNone(Qwen35Adapter._mtp_draft_path(None))
         self.assertIsNone(
             Qwen35Adapter._mtp_draft_path(ExecutionPlan(phase="inference"))
         )
+
+    def test_qwen35_minimlx_vision_is_enabled_after_runtime_text_load(self):
+        from unittest.mock import patch
+        from minimlx_runtime.adapters.qwen35 import Qwen35Adapter
+
+        class Baseline:
+            model = object()
+            tokenizer = object()
+            _dflash_draft_model = None
+
+            def load(self, *_args, **_kwargs):
+                return self
+
+        adapter = Qwen35Adapter()
+        model = descriptor(
+            model_type="qwen3_5_moe",
+            architecture="Qwen3_5MoeForConditionalGeneration",
+            metadata={"has_vision": True},
+        )
+        plan = ExecutionPlan(phase="inference", backend_adapter="qwen35-runtime")
+        with (
+            patch("minimlx_runtime.adapters.mlx_lm_standard.StandardTextAdapter", Baseline),
+            patch.object(Qwen35Adapter, "_plan_qwen35_offload", return_value=None),
+        ):
+            self.assertIs(adapter.load(model, plan), adapter)
+        self.assertTrue(adapter._minimlx_vision_active)
+        self.assertTrue(adapter._multimodal_enabled)
+
+    def test_runtime_registers_qwen35_vision_alias_for_later_image_requests(self):
+        from types import SimpleNamespace
+
+        from minimlx_runtime.runtime import Runtime
+
+        runtime = Runtime.__new__(Runtime)
+        runtime.adapters = {}
+        runtime.backend_adapters = {}
+        loaded = SimpleNamespace(_minimlx_vision_active=True)
+        runtime._register_loaded_backend_aliases(loaded)
+        self.assertIs(runtime.adapters["qwen35-minimlx-vision"], loaded)
+        self.assertIs(runtime.backend_adapters["qwen35-minimlx-vision-runtime"], loaded)
+
+    def test_qwen35_minimlx_vision_routes_images_and_video_to_backend(self):
+        from minimlx_runtime.adapters.qwen35 import Qwen35Adapter
+
+        class VisionStub:
+            def generate_mlx_image_request(self, *args, **kwargs):
+                return (args, kwargs)
+
+            def stream_mlx_image_request(self, *args, **kwargs):
+                return iter([{
+                    "event": "delta",
+                    "text": "image reply",
+                    "token_ids": [17],
+                }])
+
+        adapter = Qwen35Adapter()
+        adapter._baseline_adapter = object()
+        adapter._multimodal_enabled = True
+        adapter._minimlx_vision_active = True
+        adapter._vision_backend = VisionStub()
+        self.assertEqual(adapter.generate_multimodal("messages", ["image"]), (("messages", ["image"]), {}))
+        self.assertEqual(
+            adapter.generate_multimodal("messages", [], video_parts=["video"]),
+            (("messages", []), {"video_parts": ["video"]}),
+        )
+        self.assertEqual(
+            list(adapter.stream_multimodal("messages", ["image"])),
+            [{"text": "image reply", "token_ids": [17]}],
+        )
+
+    def test_qwen35_minimlx_image_mtp_passes_vision_embeddings_to_mtp_target(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from minimlx_runtime.adapters.qwen35_vision_backend import Qwen35VisionBackend
+
+        class Tokens:
+            def reshape(self, *_shape):
+                return self
+
+            def tolist(self):
+                return [5, 6, 7]
+
+        class Host:
+            _mtp_enabled = True
+            _dflash_enabled = False
+
+            def generate_greedy(self, prompt, maximum, step, **kwargs):
+                return prompt, [8], "answer", 1.0, 2.0
+
+        backend = Qwen35VisionBackend(Host())
+        backend._minimlx_position_target = None
+        prepared = SimpleNamespace()
+        embeddings = object()
+        with (
+            patch.object(
+                backend,
+                "_multimodal_context",
+                return_value=("formatted", ["image"], prepared, {}),
+            ),
+            patch.object(
+                backend,
+                "prepare_mlx_image_embeddings",
+                return_value=(Tokens(), embeddings, object(), object()),
+            ) as prepare,
+        ):
+            result = backend.generate_mlx_image_request(
+                ["messages"], ["image"], 16, 128, context_tokens=4096
+            )
+        self.assertEqual(result, ([5, 6, 7], [8], "answer", 1.0, 2.0))
+        prepare.assert_called_once_with(
+            prepared,
+            ["image"],
+            context_tokens=4096,
+            max_context_tokens=None,
+        )
+
+    def test_qwen35_minimlx_image_mtp_stream_uses_mtp_token_callback(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from minimlx_runtime.adapters.qwen35_vision_backend import Qwen35VisionBackend
+
+        class Tokens:
+            def reshape(self, *_shape):
+                return self
+
+            def tolist(self):
+                return [5, 6]
+
+        class Host:
+            _mtp_enabled = True
+            _dflash_enabled = False
+            tokenizer = SimpleNamespace(eos_token_ids={99})
+
+            def generate_greedy(self, prompt, maximum, step, *, on_token, input_embeddings):
+                on_token("ok", [8])
+                return prompt, [8], "ok", 1.0, 2.0
+
+        backend = Qwen35VisionBackend(Host())
+        backend._minimlx_position_target = None
+        prepared = SimpleNamespace()
+        with (
+            patch.dict(os.environ, {"MINIMLX_IGNORE_EOS": "1"}),
+            patch.object(
+                backend,
+                "_multimodal_context",
+                return_value=("formatted", ["image"], prepared, {}),
+            ),
+            patch.object(
+                backend,
+                "prepare_mlx_image_embeddings",
+                return_value=(Tokens(), object(), object(), object()),
+            ),
+        ):
+            chunks = list(
+                backend.stream_mlx_image_request(
+                    ["messages"], ["image"], 8, 128
+                )
+            )
+        self.assertEqual(chunks[0]["event"], "metadata")
+        self.assertEqual(chunks[1], {"event": "delta", "text": "ok", "token_ids": [8]})
+        self.assertEqual(chunks[2]["result"][1], [8])
+        self.assertEqual(backend.tokenizer.eos_token_ids, {99})
+
+    def test_qwen35_minimlx_vision_components_resolve_to_owned_backend(self):
+        from types import SimpleNamespace
+
+        from minimlx_runtime.runtime import Runtime
+
+        runtime = Runtime()
+        vision_backend = object()
+        adapter = SimpleNamespace(
+            processor=None,
+            _vision_backend=vision_backend,
+            _minimlx_vision_active=True,
+            model=object(),
+        )
+        processor = runtime.component_loaders["qwen35-processor-component"]
+        vision = runtime.component_loaders["qwen35-vision-encoder-component"]
+        self.assertIs(processor(adapter, None, None), vision_backend)
+        self.assertIs(vision(adapter, None, None), vision_backend)
 
     def test_runtime_dispatches_through_resolved_task_family_and_backend_plan(self):
         from minimlx_runtime.runtime import Runtime
@@ -2028,38 +2179,40 @@ class SupportArchitectureTests(unittest.TestCase):
         self.assertEqual(result.payload.text, "answer")
         self.assertEqual(result.metrics, {"prefill_ms": 3.0, "decode_ms": 4.0})
 
-    def test_vlm_text_generation_forwards_fixed_context_length(self):
+    def test_mlx_lm_text_generation_forwards_fixed_context_length(self):
         from minimlx_runtime.runtime import Runtime
 
-        class VlmAdapterStub:
+        class MlxLmAdapterStub:
+            # This obsolete marker must not redirect text requests to a
+            # multimodal/VLM generation path.
             _vlm_enabled = True
+
+            def generate_multimodal(self, *args, **kwargs):
+                raise AssertionError("text must use the MLX-LM generate path")
 
             def inference_cache_metrics(self):
                 return {"prefix_cache_hits": 2, "prefix_cache_matched_tokens": 512}
 
-            def generate_multimodal(
+            def generate(
                 self,
                 prompt,
-                images,
                 max_tokens,
+                context_tokens,
                 prefill_step_size,
                 session_id,
-                context_tokens=None,
+                **kwargs,
             ):
                 self.args = (
                     prompt,
-                    images,
                     max_tokens,
+                    context_tokens,
                     prefill_step_size,
                     session_id,
-                    context_tokens,
+                    kwargs,
                 )
                 return [1] * context_tokens, [2], "answer", 3.0, 4.0
 
-            def vision_feature_cache_metrics(self):
-                return {"hits": 0, "misses": 0, "stores": 0, "entries": 0}
-
-        adapter = VlmAdapterStub()
+        adapter = MlxLmAdapterStub()
         request = InferenceRequest(
             ModelTask.GENERATION,
             (InputMessage("user", (ContentPart(Modality.TEXT, text="question"),)),),
@@ -2072,12 +2225,21 @@ class SupportArchitectureTests(unittest.TestCase):
         self.assertEqual(
             adapter.args,
             (
-                [{"role": "user", "content": [{"type": "text", "text": "question"}]}],
-                [],
+                "question",
                 9,
+                1024,
                 512,
                 "context-test",
-                1024,
+                {
+                    "temperature": 0.0,
+                    "top_p": 1.0,
+                    "top_k": 0,
+                    "min_p": 0.0,
+                    "repetition_penalty": 1.0,
+                    "presence_penalty": 0.0,
+                    "frequency_penalty": 0.0,
+                    "max_context_tokens": None,
+                },
             ),
         )
         self.assertEqual(len(result.payload.prompt_tokens), 1024)
@@ -2085,15 +2247,17 @@ class SupportArchitectureTests(unittest.TestCase):
         self.assertEqual(result.metrics["prefix_cache_matched_tokens"], 512)
 
     def test_vlm_phase_timings_derive_ttft_and_decode_from_backend_rates(self):
-        from minimlx_runtime.adapters.qwen35 import _vlm_phase_timings
+        from tools.legacy_vlm_adapter import _phase_timings
 
         self.assertEqual(
-            _vlm_phase_timings(
-                prompt_tokens=1024,
-                generated_tokens=128,
-                prompt_tokens_per_second=512.0,
-                generation_tokens_per_second=64.0,
-                elapsed_ms=2500.0,
+            _phase_timings(
+                types.SimpleNamespace(
+                    generation_tokens=128,
+                    prompt_tps=512.0,
+                    generation_tps=64.0,
+                ),
+                1024,
+                2500.0,
             ),
             (2000.0, 2000.0),
         )
@@ -2567,11 +2731,9 @@ class SupportArchitectureTests(unittest.TestCase):
                 acceleration_artifacts={Acceleration.MTP: mtp_draft_descriptor()},
             ),
         )
-        self.assertEqual(wrong_backend_version.status, SupportStatus.DEPENDENCY_BLOCKED)
-        self.assertEqual(
-            wrong_backend_version.missing_dependencies,
-            ("mlx-vlm==0.7.2 (found 0.7.1)",),
-        )
+        # Qwen3.5 MTP now runs on the MLX-LM target and its MiniMLX-owned
+        # drafter; the unrelated mlx-vlm version must not gate this text path.
+        self.assertEqual(wrong_backend_version.status, SupportStatus.SUPPORTED)
 
     def test_qwen35_dflash_target_resolves_dflash_component_provider(self):
         model = descriptor(
@@ -2606,7 +2768,65 @@ class SupportArchitectureTests(unittest.TestCase):
             {Acceleration.DFLASH: "qwen35-dflash-draft-component"},
         )
 
-    def test_qwen_base_route_requires_mlx_lm_and_mtp_adds_mlx_vlm_dependency(self):
+    def test_qwen38_target_keeps_mtp_and_dflash_as_independent_choices(self):
+        model = descriptor(
+            components=(
+                ArtifactComponent("tokenizer", ComponentKind.TOKENIZER, "tokenizer.json"),
+                ArtifactComponent("weights", ComponentKind.TEXT_WEIGHTS, "model.safetensors"),
+            ),
+            profile=CapabilityProfile(tasks=frozenset({ModelTask.GENERATION})),
+            model_type="qwen3_5",
+            architecture="Qwen3_5ForConditionalGeneration",
+            metadata={
+                "repository_id": "mlx-community/Qwen3.8-27B-4bit",
+                "hidden_size": 5120,
+                "vocab_size": 248320,
+            },
+        )
+        mtp_draft = descriptor(
+            model_type="qwen3_5_mtp",
+            architecture="Qwen3_5MTPForCausalLM",
+            metadata={"hidden_size": 5120, "vocab_size": 248320},
+            components=(
+                ArtifactComponent("draft", ComponentKind.DRAFT_WEIGHTS, "draft.safetensors"),
+                ArtifactComponent("draft", ComponentKind.WEIGHTS_SHARD, "draft.safetensors"),
+            ),
+        )
+        resolver = CapabilityResolver(builtin_provider_registry())
+        plans = {}
+        for acceleration, artifact, backends, path in (
+            (Acceleration.MTP, mtp_draft, {"mlx-lm"}, "/models/qwen-mtp"),
+            (Acceleration.DFLASH, dflash_draft_descriptor(), {"mlx-lm", "dflash"}, "/models/qwen-dflash"),
+        ):
+            request = InferenceRequest(
+                ModelTask.GENERATION,
+                text_request().messages,
+                accelerations=frozenset({acceleration}),
+            )
+            decision, plan = resolver.resolve(
+                model,
+                request,
+                RuntimeEnvironment(
+                    backends=frozenset(backends),
+                    accelerations=frozenset({acceleration}),
+                    acceleration_components={acceleration: path},
+                    acceleration_artifacts={acceleration: artifact},
+                ),
+            )
+            self.assertEqual(decision.status, SupportStatus.SUPPORTED)
+            self.assertEqual(plan.accelerations, frozenset({acceleration}))
+            plans[acceleration] = plan
+
+        self.assertEqual(
+            plans[Acceleration.MTP].acceleration_adapters[Acceleration.MTP],
+            "qwen35-mtp-draft-component",
+        )
+        self.assertEqual(
+            plans[Acceleration.DFLASH].acceleration_adapters[Acceleration.DFLASH],
+            "qwen35-dflash-draft-component",
+        )
+
+    def test_qwen_base_route_and_mtp_require_mlx_lm_not_mlx_vlm(self):
         model = descriptor(
             components=(
                 ArtifactComponent("tokenizer", ComponentKind.TOKENIZER, "tokenizer.json"),
@@ -2630,7 +2850,7 @@ class SupportArchitectureTests(unittest.TestCase):
             text_request().messages,
             accelerations=frozenset({Acceleration.MTP}),
         )
-        mtp_missing_vlm, _ = resolver.resolve(
+        mtp_without_vlm, mtp_plan = resolver.resolve(
             model,
             mtp_request,
             RuntimeEnvironment(
@@ -2640,8 +2860,8 @@ class SupportArchitectureTests(unittest.TestCase):
                 acceleration_artifacts={Acceleration.MTP: mtp_draft_descriptor()},
             ),
         )
-        self.assertEqual(mtp_missing_vlm.status, SupportStatus.DEPENDENCY_BLOCKED)
-        self.assertEqual(mtp_missing_vlm.missing_dependencies, ("mlx-vlm",))
+        self.assertEqual(mtp_without_vlm.status, SupportStatus.SUPPORTED)
+        self.assertEqual(mtp_plan.accelerations, frozenset({Acceleration.MTP}))
 
     def test_runtime_environment_only_advertises_mtp_for_complete_checkpoint(self):
         import os
@@ -2878,7 +3098,7 @@ class SupportArchitectureTests(unittest.TestCase):
         parts = request.messages[0].content
         self.assertEqual(parts[1].data_base64, "iVBORw0KGgo=")
         self.assertEqual(
-            Runtime._vlm_messages(request),
+            Runtime._multimodal_messages(request),
             [
                 {
                     "role": "user",
@@ -2907,7 +3127,7 @@ class SupportArchitectureTests(unittest.TestCase):
             )),),
         )
         self.assertEqual(
-            Runtime._vlm_messages(request),
+            Runtime._multimodal_messages(request),
             [{"role": "user", "content": [
                 {"type": "text", "text": "Summarize this clip: "},
                 {"type": "video"},
@@ -2921,7 +3141,7 @@ class SupportArchitectureTests(unittest.TestCase):
         from io import BytesIO
         from unittest.mock import patch
         from PIL import Image
-        from minimlx_runtime.adapters.mlx_vlm import MLXVLMAdapter
+        from tools.legacy_vlm_adapter import MLXVLMAdapter
         from minimlx_runtime.types import VideoFrame
 
         image = Image.new("RGB", (8, 8), "red")
@@ -2973,7 +3193,7 @@ class SupportArchitectureTests(unittest.TestCase):
         self.assertIn("pixel_values_videos", result[-1])
 
     def test_video_template_uses_native_processor_and_preserves_typed_content(self):
-        from minimlx_runtime.adapters.mlx_vlm import _apply_vlm_chat_template
+        from tools.legacy_vlm_adapter import _apply_vlm_chat_template
 
         class Processor:
             def apply_chat_template(self, messages, **kwargs):
@@ -3016,16 +3236,14 @@ class SupportArchitectureTests(unittest.TestCase):
                 ContentPart(Modality.VIDEO, data_base64="dmlkZW8=", mime_type="video/mp4"),
             )),),
         )
-        with self.assertRaisesRegex(NotImplementedError, "mixing image and video"):
+        with self.assertRaisesRegex(NotImplementedError, "image and video inputs cannot be mixed"):
             Runtime._execute_generation(AdapterStub(), request)
 
-    def test_vlm_executor_forwards_video_and_template_kwargs(self):
+    def test_multimodal_executor_forwards_video_and_template_kwargs(self):
         from minimlx_runtime.runtime import Runtime
         from minimlx_runtime.types import VideoFrame
 
-        class VlmAdapterStub:
-            _vlm_enabled = True
-
+        class MultimodalAdapterStub:
             def generate_multimodal(self, messages, images, max_tokens, prefill_step_size, session_id, **kwargs):
                 self.args = (messages, images, kwargs)
                 return [1], [2], "answer", 3.0, 4.0
@@ -3033,7 +3251,7 @@ class SupportArchitectureTests(unittest.TestCase):
             def vision_feature_cache_metrics(self):
                 return {}
 
-        adapter = VlmAdapterStub()
+        adapter = MultimodalAdapterStub()
         video = ContentPart(Modality.VIDEO, frames=(VideoFrame(0, data_base64="aW1hZ2U="),))
         request = InferenceRequest(
             ModelTask.GENERATION,
@@ -3048,10 +3266,10 @@ class SupportArchitectureTests(unittest.TestCase):
         self.assertEqual(kwargs["chat_template_kwargs"], {"enable_thinking": False})
 
     def test_remote_images_are_rejected_by_default(self):
-        from minimlx_runtime.adapters.qwen35 import Qwen35Adapter
+        from minimlx_runtime.adapters.qwen35_vision_backend import Qwen35VisionBackend
 
         with self.assertRaisesRegex(ValueError, "remote images are disabled"):
-            Qwen35Adapter._image_input(
+            Qwen35VisionBackend._image_input(
                 ContentPart(Modality.IMAGE, uri="https://example.invalid/image.png")
             )
 

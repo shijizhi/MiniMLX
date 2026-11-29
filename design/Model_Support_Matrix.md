@@ -57,10 +57,12 @@ environment is `mlx-vlm 0.7.2`, MLX 0.32.2, and mlx-lm 0.31.3. Historical
 functional checks loaded it through the shared upstream `mlx-vlm` implementation
 using the checkpoint's `qwen3_5` architecture declaration. This is loader
 compatibility evidence, not evidence that Qwen3.8 uses or inherits a Qwen3.5
-MiniMLX optimization. The current resolver excludes Qwen3.8 from Qwen3.5
-providers and routes its text and media requests through the shared upstream
-MLX-LM and MLX-VLM implementations respectively; device-side regression of this
-new route remains to be run.
+MiniMLX optimization. Current routing uses the Qwen3.5-compatible MLX-LM target
+and MiniMLX vision adapter for text, image, and video. A previous resolver
+exclusion based on the `Qwen3.8` repository name has been removed; Flash Next
+remains a separate `qwen4_exp` family. The historical functional results below
+were collected through the legacy VLM route; current route evidence is recorded
+in the MLX-LM/MiniMLX comparison section below.
 
 Functional checks on the actual checkpoint:
 
@@ -78,7 +80,7 @@ Functional checks on the actual checkpoint:
   EOS and decoded to empty text; these are execution-boundary checks, not
   long-context answer-quality passes.
 
-The shared VLM path now routes video for checkpoints that declare a video
+The former shared VLM path routed video for checkpoints that declare a video
 processor and carries `chat_template_kwargs` into the native processor template.
 On Qwen3.8, a four-frame timestamped synthetic clip completed actual Metal
 inference and correctly described the red-to-blue transition. Template rendering
@@ -100,10 +102,25 @@ not reasoning-quality parity or every template option.
 - No separate Qwen3.8 MTP draft checkpoint was installed and the selected plan
   enabled no acceleration; MTP acceleration is untested.
 
-Conclusion: text, image and timestamped-frame video generation are now
-functionally compatible on this checkpoint through the shared Qwen VLM path.
-Broader video file/API coverage, option-by-option template behavior and MTP
-remain follow-up validation rather than blockers for the implemented path.
+Conclusion: the listed legacy runs establish text, image and timestamped-frame
+video behavior for this checkpoint.
+
+### Current MLX-LM/MiniMLX route comparison (2026-11-27)
+
+The real Qwen3.8-27B checkpoint was compared against the legacy VLM route with
+`tools/compare_qwen35_vision_routes.py --repeat 2`. Eight image/video cases
+were run twice per route: single image, counting, multi-turn image follow-up,
+negative object presence, ordered two-image comparison, timestamped video,
+OCR, and data-URI OCR. All 16 comparisons passed; prompt token IDs, generated
+token IDs, and normalized text matched in every run. This comparison also
+verified a video preprocessing fix: the MiniMLX processor now honors the
+checkpoint's top-level `min_pixels`/`max_pixels` fields instead of enlarging
+frames using a generic fallback.
+
+The same 16/16 parity result was obtained with the local
+`mlx-community/Qwen3.5-35B-A3B-4bit` checkpoint. These checks validate the
+covered image/video generation cases only; MTP, session cache, and SSD paging
+remain separate validation items.
 
 ## Horizontal expansion: Qwen2.5
 
@@ -120,21 +137,20 @@ every Qwen2 conversion or task.
 | Qwen2.5-0.5B-Instruct-4bit | MLX affine Q4, group 64 | `qwen2` / `Qwen2ForCausalLM` | Qwen2Adapter | PASS twice: `Hello! How can` (4 tokens) | context-pass 1K/4K/16K; five-run benchmark below |
 | Qwen2.5-7B-Instruct-4bit | MLX affine Q4, group 64 | `qwen2` / `Qwen2ForCausalLM` | Qwen2Adapter | PASS twice with identical tokens: `Hello! How can` (4 tokens) | context-pass 1K/4K/16K; 32K boundary-pass; 6.297 GiB peak |
 | Qwen2.5-Coder-7B-Instruct-4bit | MLX affine Q4, group 64 | `qwen2` / `Qwen2ForCausalLM` | Qwen2Adapter | PASS twice with identical tokens; code-generation smoke returned Python | 1K/4K/8K/16K matrix completed; EOS before 128 at 4K/16K; 32K boundary-pass; 6.297 GiB peak |
-| Qwen2.5-VL-7B-Instruct-4bit | MLX affine Q4, group 64 | `qwen2_5_vl` / `Qwen2_5_VLForConditionalGeneration` | Shared `MLXVLMAdapter` / `mlx-vlm` | PASS: 8 correctness cases x2, streaming, local-file image and ordered multi-image | Functional smoke/regression PASS; visual robustness, video, long-context and broad quality benchmark pending |
+| Qwen2.5-VL-7B-Instruct-4bit | MLX affine Q4, group 64 | `qwen2_5_vl` / `Qwen2_5_VLForConditionalGeneration` | MiniMLX processor/vision + MLX-LM target | Single/double-image and timestamped-video generation plus image/video streaming: stable token parity over two runs | Mixed image+video returns empty output on legacy route but stable non-empty output on migrated route; cache, acceleration and broader quality validation remain pending |
 
 ### Qwen2.5-VL-7B-Instruct-4bit
 
 The local checkpoint is complete (two weight shards, index, tokenizer, and
 processor metadata; 5.3 GiB on disk). Its descriptor reports `qwen2_5_vl`,
 Q4/group 64, 28 layers, hidden size 3,584, and a vision configuration. MiniMLX
-now discovers its vision components and resolves it to the family-neutral
-`mlx-vlm-generation` route and shared `MLXVLMAdapter`; there is no Qwen2.5-
-specific VLM branch. Qwen3.5 retains its higher-priority route but uses the
-same VLM backend base, with its optional vision-feature cache layered on top.
+now discovers its vision components and resolves it to the Qwen2.5-specific
+MiniMLX/MLX-LM route. Qwen3.5 and Qwen4 use their own MiniMLX vision adapters;
+they no longer share the legacy VLM backend base.
 
-On the Mac's Metal device with `mlx-vlm 0.7.2` (MLX 0.32.2, mlx-lm 0.31.3),
-MiniMLX itself passed a deterministic, project-authored correctness suite against
-the local checkpoint. Eight case types were each run twice with greedy decoding;
+The local checkpoint previously passed a deterministic, project-authored
+correctness suite through the legacy route. Eight case types were each run
+twice with greedy decoding;
 all 16 answers met their explicit expected-answer checks, and each pair of
 repeated outputs matched:
 
@@ -150,11 +166,14 @@ repeated outputs matched:
 The repeatable in-memory suite is `tools/evaluate_vlm_correctness.py`; it emits
 per-case answers and timing diagnostics as JSON Lines. These are controlled
 functional probes with known answers, not a standardized visual benchmark and
-not evidence of broad real-world visual reasoning quality. The result validates
-the shared MiniMLX route and these image/request forms on Qwen2.5-VL, not every
-architecture supported by upstream `mlx-vlm`. Aspect-ratio/resolution stress,
-video, long-context, broader conversation/API/UI integration, and Qwen3.5
-cache-regression checks remain pending.
+not evidence of broad real-world visual reasoning quality. Same-device
+comparisons of the current MiniMLX/MLX-LM route established exact greedy prompt
+and generated-token parity for single/double images and timestamped video, plus
+image/video streaming, over two runs. Mixed image+video keeps the same prompt
+IDs, but legacy returns empty output while the migrated route returns stable
+non-empty output. Neither result generalizes to every architecture formerly
+supported by upstream `mlx-vlm`. Aspect-ratio/resolution stress, long-context,
+cache, acceleration, and broader conversation/API/UI integration remain pending.
 
 Qwen2.5-7B test environment: MacBook Pro M5 Pro, 64 GB, macOS 27.0.1,
 Python 3.13.12, MLX 0.32.2, mlx-lm 0.31.3. Model files occupy 4.0 GiB.
@@ -252,15 +271,15 @@ Command: `PYTHONPATH=python .venv/bin/python tools/benchmark_context_matrix.py
 
 ## Vision-language route
 
-Qwen3.5 checkpoints that declare a vision configuration and contain processor,
-vision-encoder, tokenizer, and text-weight components now resolve to the
-`qwen35-vlm` provider. Image and text parts are converted at the adapter
-boundary and executed through `mlx-vlm`; text-only requests on the same loaded
-VLM instance use the same backend. The resolver reports `dependency_blocked`
-when `mlx-vlm` is unavailable and `missing_component` when the checkpoint
-manifest is incomplete. The native `mlx-vlm` model embedding path is used for
-prefill, and projected feature reuse is delegated to
-`mlx-vlm.VisionFeatureCache`.
+Qwen3.5 image/video requests now resolve to `qwen35-minimlx-vision` and use the
+MiniMLX processor/vision tower with the MLX-LM target and `input_embeddings`
+generation path. Text-only requests remain on the separate `qwen35-mlx-lm`
+provider, preserving the independent text acceleration path. Same-device
+legacy comparisons on Qwen3.5-9B, Qwen3.8-27B and Qwen3.5-35B now pass the
+covered image/video generation cases twice with exact prompt/generated-token
+parity. Session cache, MTP and SSD paging combinations remain to be verified;
+the earlier device-smoke rows below are historical results from the former VLM
+route.
 
 ### Device smoke evidence
 
@@ -439,8 +458,9 @@ was added.
   position length 262,144. The checkpoint also contains vision and audio
   components; this run validates text generation only.
 - Quantization: MLX affine Q4, group size 64; checkpoint size 6.3 GiB on disk.
-- Route: family-neutral `mlx-vlm-generation` baseline / `mlx-vlm-runtime`;
-  no Gemma-specific adapter, acceleration, or optimization provider.
+- Route: Gemma4 unified now defaults to `gemma4-mlx-lm-vision` with MLX-LM text
+  target and MiniMLX vision glue. The text context measurements below predate
+  this route migration; no Gemma-specific acceleration is declared.
 - Compatibility: two independent Metal loads and 8-token greedy generations
   passed. Both produced the identical token sequence
   `[236776, 2028, 25537, 563, 496, 1944, 1076, 529]` and text
@@ -458,11 +478,13 @@ was added.
 | 8K | 8,309.6 ms | 29.18 ms | 985.9 | 34.54 | 128/128 | 12,444.2 ms | 7.985 GiB |
 | 16K | 17,704.0 ms | 29.52 ms | 925.4 | 34.14 | 128/128 | 21,887.7 ms | 8.442 GiB |
 
-- Route resolution initially selected `mlx-lm-standard` because the broad
-  `gemma` family token matched `gemma4_unified`. The family-neutral VLM route
-  now ranks above broad text-family matches when required vision components
-  are present; Qwen3.5's more specific provider keeps higher priority. The
-  corrected plan was confirmed by both inspect and actual model loading.
+- The text-only measurements above predate the Gemma4 unified migration. The
+  current resolver selects `gemma4-mlx-lm-vision` for TEXT/IMAGE/VIDEO and uses
+  the MLX-LM Gemma4 target with MiniMLX unified-vision glue. A two-run Metal
+  comparison verified the covered image/video generation prompt IDs, generated
+  IDs and normalized text; video and OCR streaming text also matched. The color
+  gold probe was a shared miss on both routes. Session cache and other input
+  variations remain unverified.
 - Commands: `tools/verify_model_support.py <model-dir> --prompt 'Write a short
   sentence explaining what a model adapter does.' --max-tokens 8` (run twice);
   `tools/benchmark_context_matrix.py <model-dir>
@@ -470,10 +492,10 @@ was added.
   --repeats 5 --step 1024 --contexts 1024 4096 8192 16384`. The 8K context
   was measured in a separate follow-up run with the same settings.
 
-Result: `loadable`, `smoke-pass`, and text-only `context-pass` through 16K for
-this Gemma 4 checkpoint. Image and audio input are not validated by these runs;
-do not treat the text results as multimodal acceptance or a cross-runtime
-performance comparison.
+Result: the recorded text route had `loadable`, `smoke-pass`, and text-only
+`context-pass` through 16K. It does not validate the current image/video route
+or audio input; do not treat the text results as multimodal acceptance or a
+cross-runtime performance comparison.
 
 ## Mistral Nemo Instruct 2407 MLX 4-bit
 
