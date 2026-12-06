@@ -65,6 +65,10 @@ MiniMLX 为 Apple Silicon 构建，采用原生 macOS 应用体验。加载支�
 
 无论是聊天、编程，还是自己的项目，都可以通过熟悉的界面管理本地模型和服务。服务地址、端口和可选的身份验证均可在设置中调整。
 
+### 提取文档文字
+
+本地 API 可以调用已加载的视觉模型，逐页识别 PDF 和图片，并按顺序返回 Markdown；可选择文档、表格或公式识别模式。当前能力、调用格式和限制请参阅[文档 OCR 指南](docs/ocr.md)。
+
 ### 一切尽在眼前
 
 在概览页面查看当前模型、服务状态、请求、Token 吞吐量、内存和 GPU 活动。需要更多信息时，可以直接查看模型详情或运行性能测试。
@@ -121,3 +125,5 @@ curl http://127.0.0.1:18765/v1/chat/completions \
 ## 许可证
 
 MiniMLX 基于 [Apache License 2.0](LICENSE) 开源。第三方声明请参阅 [NOTICE](NOTICE)。
+
+现已支持 Qwen4-35B-A3B 普通加载文本推理，请使用 [`mlx-community/Qwen4-35B-A3B-4bit-text`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit-text)。详见[支持范围](docs/qwen4-moe.md)。

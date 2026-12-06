@@ -103,6 +103,54 @@ MiniMLX includes or distributes the following third-party materials:
    the applicable notice and permission terms are included in
    licenses/MLX-VLM-MIT.txt.
 
+12. PDF rendering
+
+   MiniMLX uses pypdfium2 to render PDF pages:
+   https://github.com/pypdfium2-team/pypdfium2
+   pypdfium2 is provided under Apache-2.0 OR BSD-3-Clause. Its included
+   PDFium binary and other bundled dependencies are subject to their own
+   license terms; see the pypdfium2 distribution metadata and documentation.
+
+13. MiniCPM-OCR vision tower
+
+   python/minimlx_runtime/minicpm_ocr_vision.py adapts the SigLIP vision
+   encoder from mlx-vlm/models/minicpmv4_6/vision.py. The OCR merger and
+   vision integration in minicpm_ocr_model.py, multimodal rotary positions in
+   minicpm_ocr_rope.py, and image slicing in minicpm_ocr_processor.py also
+   adapt the corresponding MiniCPM-V model and processor architecture:
+   https://github.com/Blaizzy/mlx-vlm
+   Copyright © 2025 Prince Canuma. It is licensed under the MIT License;
+   the applicable notice and permission terms are included in
+   licenses/MLX-VLM-MIT.txt.
+
+14. PP-DocLayoutV3 layout detector
+
+   python/minimlx_runtime/pp_doclayout/ adapts the MLX PP-DocLayoutV3
+   inference architecture from mlx-vlm/models/pp_doclayout_v3:
+   https://github.com/Blaizzy/mlx-vlm
+   Copyright © 2025 Prince Canuma. It is licensed under the MIT License;
+   the applicable notice and permission terms are included in
+   licenses/MLX-VLM-MIT.txt.
+
+15. MiniCPM-OCR image preprocessing behavior
+
+   MiniCPM OCR image-size alignment, small-image upscaling, and visual-token
+   accounting in python/minimlx_runtime/minicpm_ocr_processor.py follow the
+   public processor behavior documented by OpenBMB and Hugging Face
+   Transformers:
+   https://github.com/OpenBMB/MiniCPM-o
+   https://github.com/huggingface/transformers
+   Transformers is licensed under Apache-2.0. MiniMLX implements this
+   preprocessing independently using NumPy, Pillow, and OpenCV; it does not
+   import Transformers' Torch image processor at runtime.
+
 Additional transitive dependencies are governed by the licenses recorded in
 their respective package metadata and lockfiles. Redistributors must retain
 the applicable license and attribution notices.
+
+Qwen4-MoE text implementation
+
+python/minimlx_runtime/qwen4_moe/ contains official Apple MLX-LM source
+from commit 7b35ab57159442082a64f0a8282ea61b4940cd17 (PR #2140),
+with package-relative imports. Copyright © 2026 Apple Inc.
+The MIT license is included in that directory as LICENSE.

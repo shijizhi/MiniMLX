@@ -129,9 +129,15 @@ class StandardTextAdapter:
             and architecture.endswith("forconditionalgeneration")
         )
         qwen4_text = (
-            model_type == "qwen4_exp"
+            model_type in {"qwen4_exp", "qwen4_moe"}
             and architecture.endswith("forconditionalgeneration")
         )
+        if model_type == "qwen4_moe" and descriptor.metadata.get("has_vision"):
+            # This initial route supports the official text-only conversion.
+            # A multimodal checkpoint needs its own vision adapter.
+            return False
+        if model_type == "qwen4_moe" and qwen4_text:
+            return True
         if not causal_lm and not qwen35_text and not inkling_conditional and not qwen4_text:
             return False
 
@@ -327,6 +333,18 @@ class StandardTextAdapter:
                 self.model, self.tokenizer = load_deepseek41_mlx_lm(
                     normal_model_dir,
                     lazy=lazy or deepseek_offload_enabled,
+                )
+            elif descriptor.model_type.lower() == "qwen4_moe":
+                from mlx_lm.utils import load_model, load_tokenizer
+                from ..qwen4_moe import Model, ModelArgs
+
+                self.model, config = load_model(
+                    Path(normal_model_dir), lazy=lazy, model_config=model_config,
+                    get_model_classes=lambda config: (Model, ModelArgs),
+                )
+                self.tokenizer = load_tokenizer(
+                    Path(normal_model_dir), tokenizer_config,
+                    eos_token_ids=config.get("eos_token_id"),
                 )
             else:
                 self.model, self.tokenizer = load(

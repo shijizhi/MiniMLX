@@ -90,6 +90,8 @@ pub struct ModelEntry {
 #[serde(default)]
 pub struct ModelInferenceOptions {
     pub alias: Option<String>,
+    /// None inherits checkpoint defaults; "off" disables layout detection.
+    pub ocr_layout_model: Option<String>,
     pub max_tokens: Option<u32>,
     pub max_context_tokens: Option<u32>,
     pub temperature: Option<f32>,
@@ -1938,6 +1940,12 @@ impl Backend {
         if already_running {
             return Ok(());
         }
+        let layout_model = model_options.and_then(|o| o.ocr_layout_model.as_deref());
+        if let Some(path) = layout_model.filter(|p| *p != "off") {
+            if !is_layout_model_dir(Path::new(path)) {
+                return Err("The selected OCR layout model is missing or is not a PP-DocLayoutV3 MLX checkpoint".into());
+            }
+        }
         let execution_path = self.execution_model_path(model_path, model_options, None, true)?;
         if self.configured_auth_required
             && self.configured_api_key.as_deref().is_none_or(str::is_empty)
@@ -2015,6 +2023,7 @@ impl Backend {
             .arg("minimlx_runtime")
             .arg("api")
             .arg(&execution_path)
+            .args(layout_model.into_iter().flat_map(|path| ["--layout-model-dir", path]))
             .args([
                 "--host",
                 &self.configured_host,
@@ -2290,7 +2299,14 @@ fn discover_model_directories(configured_roots: &[PathBuf]) -> Vec<PathBuf> {
 /// A downloaded speculative checkpoint is a managed model-library artifact,
 /// even when it intentionally lacks the tokenizer needed to run by itself.
 fn is_managed_model_dir(path: &Path) -> bool {
-    is_model_dir(path) || is_speculative_draft_dir(path)
+    is_model_dir(path) || is_speculative_draft_dir(path) || is_layout_model_dir(path)
+}
+
+pub fn is_layout_model_dir(path: &Path) -> bool {
+    !is_cache_path(path) && complete_weight_files(path)
+        && fs::read_to_string(path.join("config.json")).ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .is_some_and(|config| config.get("model_type").and_then(Value::as_str) == Some("pp_doclayout_v3"))
 }
 
 fn is_speculative_draft_dir(path: &Path) -> bool {
@@ -2508,6 +2524,8 @@ fn is_model_dir(path: &Path) -> bool {
     {
         return false;
     }
+
+    if is_layout_model_dir(path) { return false; }
 
     // Hub caches also contain auxiliary OCR / speech checkpoints. They have
     // tokenizer/config files but are not loadable by MiniMLX's text runtime.
@@ -2946,25 +2964,13 @@ fn estimate_model_weight_memory(model_path: &str) -> u64 {
             .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
             .sum()
     } else {
+        // Only actual checkpoint tensors become resident. Download caches,
+        // tokenizer assets and auxiliary checkpoint directories do not.
         fs::read_dir(root)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                !p.file_name().is_some_and(|n| {
-                    n.to_string_lossy().starts_with(".minimlx-ssd")
-                        || n.to_string_lossy().starts_with(".minimlx-mtp")
-                })
-            })
-            .map(|p| {
-                if p.is_dir() {
-                    directory_size(&p)
-                } else {
-                    fs::metadata(p).map(|m| m.len()).unwrap_or(0)
-                }
-            })
+            .ok().into_iter().flatten().flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "safetensors"))
+            .filter_map(|path| fs::metadata(path).ok().map(|metadata| metadata.len()))
             .sum()
     };
     let resident_size = weight_size.saturating_sub(
@@ -2974,6 +2980,20 @@ fn estimate_model_weight_memory(model_path: &str) -> u64 {
             0
         },
     );
+    let qwen4_text = fs::read_to_string(root.join("config.json")).ok()
+        .and_then(|contents| serde_json::from_str::<Value>(&contents).ok())
+        .is_some_and(|config| config.get("model_type").and_then(Value::as_str) == Some("qwen4_moe")
+            && config.get("vision_config").is_none()
+            && config.get("quantization").or_else(|| config.get("quantization_config"))
+                .and_then(|q| q.get("mode")).and_then(Value::as_str) == Some("affine"));
+    if qwen4_text && resident_size > 0 {
+        // This MLX text checkpoint loads packed tensors directly, including
+        // per-head PLE tables. A 25% size multiplier invents ~7 GiB of extra
+        // resident tensors for the 29 GiB Q4 checkpoint. Budget a minimum
+        // 2 GiB workspace (or 5% for larger variants), separately from KV
+        // cache and the OS reserve. This is an estimate, not a RAM limit.
+        return resident_size.saturating_add((resident_size / 20).max(2 * GIB));
+    }
     resident_size.saturating_mul(MODEL_WEIGHT_OVERHEAD_NUMERATOR) / MODEL_WEIGHT_OVERHEAD_DENOMINATOR
 }
 
@@ -2991,7 +3011,7 @@ fn estimate_model_runtime_memory(model_path: &str, context_tokens: u32) -> u64 {
         keys.iter()
             .find_map(|key| model_config.get(*key).and_then(Value::as_u64))
     };
-    let layers = (config.get("model_type").and_then(Value::as_str) == Some("qwen4_exp"))
+    let layers = (matches!(config.get("model_type").and_then(Value::as_str), Some("qwen4_exp" | "qwen4_moe")))
         .then(|| model_config.get("layer_types").and_then(Value::as_array))
         .flatten()
         .filter(|types| !types.is_empty())
@@ -3384,12 +3404,32 @@ mod model_discovery_tests {
     }
 
     #[test]
+    fn qwen4_moe_load_budget_counts_packed_weights_and_workspace() {
+        let model = model_fixture(
+            r#"{"model_type":"qwen4_moe","quantization":{"bits":4,"group_size":64,"mode":"affine"},"text_config":{"num_hidden_layers":40,"num_key_value_heads":2,"head_dim":256,"layer_types":["linear_attention","linear_attention","linear_attention","full_attention"]}}"#,
+            "qwen4-moe-load-budget",
+        );
+        let weights = model.join("model.safetensors");
+        fs::File::create(&weights).unwrap().set_len(29 * super::GIB).unwrap();
+        fs::create_dir_all(model.join(".cache")).unwrap();
+        fs::File::create(model.join(".cache/unused-download")).unwrap().set_len(8 * super::GIB).unwrap();
+        let path = model.display().to_string();
+        assert_eq!(super::estimate_model_weight_memory(&path), 31 * super::GIB);
+        // Only the declared full attention layer contributes a growing KV cache.
+        assert_eq!(estimate_model_runtime_memory(&path, 8) - estimate_model_runtime_memory(&path, 0), 8 * 2 * 256 * 4 * 3 / 2);
+        assert!(super::estimate_model_weight_memory(&path) + super::memory_headroom(64 * super::GIB) < 36 * super::GIB);
+        fs::remove_dir_all(model).unwrap();
+    }
+
+    #[test]
     fn memory_estimate_includes_context_kv_cache() {
         let model = model_fixture(
             r#"{"model_type":"test","num_hidden_layers":2,"num_key_value_heads":1,"hidden_size":16,"num_attention_heads":4}"#,
             "memory-estimate",
         );
-        let weights = super::directory_size(&model)
+        let weights = fs::read_dir(&model).unwrap().flatten()
+            .map(|entry| entry.path()).filter(|p| p.extension().is_some_and(|ext| ext == "safetensors"))
+            .map(|p| fs::metadata(p).unwrap().len()).sum::<u64>()
             .saturating_mul(super::MODEL_WEIGHT_OVERHEAD_NUMERATOR)
             / super::MODEL_WEIGHT_OVERHEAD_DENOMINATOR;
         let zero_context = estimate_model_runtime_memory(&model.display().to_string(), 0);

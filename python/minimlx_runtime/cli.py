@@ -74,6 +74,10 @@ def main() -> None:
     )
     api = subparsers.add_parser("api", help="run an OpenAI-compatible local HTTP API")
     api.add_argument("model_dir")
+    api.add_argument(
+        "--layout-model-dir",
+        help="override the OCR model's default local PP-DocLayoutV3 checkpoint; use 'off' to disable",
+    )
     api.add_argument("--host", default="127.0.0.1")
     api.add_argument("--port", type=int, default=8000)
     api.add_argument("--max-tokens", type=int, default=32768)
@@ -119,6 +123,14 @@ def main() -> None:
     runtime = _runtime(args)
     try:
         runtime.load(args.model_dir)
+        if args.command == "api":
+            layout_model_dir = args.layout_model_dir
+            if layout_model_dir == "off":
+                layout_model_dir = None
+            elif layout_model_dir is None:
+                layout_model_dir = runtime.default_document_layout_model_dir(args.model_dir)
+            if layout_model_dir:
+                runtime.load_document_layout_model(layout_model_dir)
     except Exception:
         if args.command == "api":
             logging.getLogger("minimlx.api.startup").exception(

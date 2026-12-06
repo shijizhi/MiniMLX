@@ -60,6 +60,7 @@ STANDARD_MLX_LM_TEXT_FAMILIES = (
     "qwen3_5",
     "qwen3_5_moe",
     "qwen4_exp",
+    "qwen4_moe",
     "rwkv7",
     "smollm3",
     "stablelm",

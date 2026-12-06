@@ -53,6 +53,7 @@ class Runtime:
         from .adapters import (
             DeepSeek41MLXLmAdapter,
             Gemma4UnifiedAdapter,
+            MiniCPMOCRAdapter,
             Qwen35Adapter,
             Qwen4VLAdapter,
         )
@@ -62,6 +63,7 @@ class Runtime:
 
         qwen35 = Qwen35Adapter()
         gemma4_unified = Gemma4UnifiedAdapter()
+        minicpm_ocr = MiniCPMOCRAdapter()
         mlx_lm_vision = MLXLMVisionAdapter()
         qwen25_vl = Qwen25VLAdapter()
         qwen4_vision = Qwen4VLAdapter()
@@ -70,6 +72,7 @@ class Runtime:
         adapters = [
             qwen35,
             gemma4_unified,
+            minicpm_ocr,
             deepseek41_vision,
             mlx_lm_vision,
             qwen25_vl,
@@ -83,6 +86,7 @@ class Runtime:
             "mlx-lm-vision-runtime": mlx_lm_vision,
             "deepseek41-mlx-lm-runtime": deepseek41_vision,
             "gemma4-mlx-lm-vision-runtime": gemma4_unified,
+            "minicpm-ocr-mlx-lm-runtime": minicpm_ocr,
             "qwen25-mlx-lm-runtime": qwen25_vl,
             "mlx-lm-standard-runtime": standard_text,
             "qwen4-mlx-lm-vision-runtime": qwen4_vision,
@@ -96,6 +100,7 @@ class Runtime:
             mlx_lm_vision.name: mlx_lm_vision.name,
             deepseek41_vision.name: deepseek41_vision.name,
             gemma4_unified.name: gemma4_unified.name,
+            minicpm_ocr.name: minicpm_ocr.name,
             "gemma4-mlx-lm-vision": gemma4_unified.name,
             qwen25_vl.name: qwen25_vl.name,
             standard_text.name: standard_text.name,
@@ -127,6 +132,10 @@ class Runtime:
             "gemma4-text-weights-component": lambda adapter, _descriptor, _plan: adapter.model,
             "gemma4-processor-component": lambda adapter, _descriptor, _plan: adapter.processor,
             "gemma4-vision-encoder-component": lambda adapter, _descriptor, _plan: adapter.model,
+            "minicpm-ocr-tokenizer-component": lambda adapter, _descriptor, _plan: adapter.tokenizer,
+            "minicpm-ocr-text-weights-component": lambda adapter, _descriptor, _plan: adapter.model,
+            "minicpm-ocr-processor-component": lambda adapter, _descriptor, _plan: adapter.processor,
+            "minicpm-ocr-vision-encoder-component": lambda adapter, _descriptor, _plan: adapter.model,
             "qwen4-mlx-lm-processor-component": lambda adapter, _descriptor, _plan: adapter._vision_backend,
             "qwen4-mlx-lm-vision-encoder-component": lambda adapter, _descriptor, _plan: adapter._vision_backend,
         }
@@ -138,6 +147,7 @@ class Runtime:
             "mlx-lm-vision": self._execute_generation,
             "deepseek41-mlx-lm-vision": self._execute_generation,
             "gemma4-mlx-lm-vision": self._execute_generation,
+            "minicpm-ocr-mlx-lm": self._execute_generation,
             "qwen25-mlx-lm-vision": self._execute_generation,
             "qwen4-mlx-lm-vision": self._execute_generation,
         }
@@ -146,6 +156,10 @@ class Runtime:
         self.providers = builtin_provider_registry()
         self.resolver = CapabilityResolver(self.providers)
         self.adapter = None
+        # Optional OCR layout stage. Kept separate from the vision-language
+        # recognizer so document detection can be implemented in MiniMLX
+        # without coupling OCR orchestration to one model family.
+        self.document_layout_detector = None
         self._instance: ModelInstance | None = None
         self._runtime_environment: RuntimeEnvironment | None = None
         self.descriptor = None
@@ -459,6 +473,7 @@ class Runtime:
 
     def unload(self) -> None:
         """Unload the active model while keeping the runtime reusable."""
+        self.unload_document_layout_model()
         old_adapter = self.adapter
         old_instance = getattr(self, "_instance", None)
         self._instance = None
@@ -904,6 +919,84 @@ class Runtime:
             prefill_ms=result.metrics["prefill_ms"],
             decode_ms=result.metrics["decode_ms"],
         )
+
+    def ocr_document(
+        self,
+        data: bytes,
+        *,
+        filename: str = "document",
+        mime_type: str | None = None,
+        mode: str = "document",
+        instructions: str = "",
+        max_tokens: int = 4096,
+        max_pages: int = 100,
+        render_dpi: int = 180,
+        context_tokens: int | None = None,
+        max_context_tokens: int | None = None,
+    ) -> "OCRDocument":
+        """Extract ordered Markdown from a PDF or image with a loaded vision model."""
+        from .document_ocr import ocr_document
+
+        return ocr_document(
+            self,
+            data,
+            filename=filename,
+            mime_type=mime_type,
+            mode=mode,
+            instructions=instructions,
+            max_tokens=max_tokens,
+            max_pages=max_pages,
+            render_dpi=render_dpi,
+            context_tokens=context_tokens,
+            max_context_tokens=max_context_tokens,
+        )
+
+    def set_document_layout_detector(self, detector) -> None:
+        """Attach a layout detector implementing ``detect(PIL.Image)``.
+
+        Recognition continues to use the loaded MiniMLX vision model. The
+        detector returns ``DocumentRegion`` objects in page pixel coordinates.
+        """
+        if detector is not None and not callable(getattr(detector, "detect", None)):
+            raise TypeError("detector must provide detect(image)")
+        previous = self.document_layout_detector
+        self.document_layout_detector = detector
+        if previous is not None and previous is not detector:
+            release = getattr(previous, "unload", None)
+            if callable(release):
+                release()
+
+    def load_document_layout_model(
+        self,
+        model_dir: str | Path,
+        *,
+        confidence: float = 0.35,
+        image_size: int = 1024,
+    ):
+        """Load a local PP-DocLayoutV3 MLX checkpoint for document OCR."""
+        from .pp_doclayout.loader import PPDocLayoutV3Detector, load_layout_model
+
+        model = load_layout_model(model_dir)
+        detector = PPDocLayoutV3Detector(
+            model, confidence=confidence, image_size=image_size
+        )
+        self.set_document_layout_detector(detector)
+        return detector
+
+    @staticmethod
+    def default_document_layout_model_dir(model_dir: str | Path) -> str | None:
+        """Resolve layout defaults from the OCR model's own config metadata."""
+        from .ocr_model_defaults import layout_model_for
+
+        return layout_model_for(model_dir)
+
+    def unload_document_layout_model(self) -> None:
+        """Release the optional layout model independently of the OCR model."""
+        detector = getattr(self, "document_layout_detector", None)
+        self.document_layout_detector = None
+        release = getattr(detector, "unload", None)
+        if callable(release):
+            release()
 
     def clear_session(self, session_id: str) -> None:
         if self.adapter is None:

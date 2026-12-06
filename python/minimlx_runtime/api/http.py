@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import hmac
 import ipaddress
@@ -699,7 +701,7 @@ def serve_http(
                 self._json(404, {"error": {"message": "not found", "type": "not_found"}})
 
         def do_POST(self) -> None:
-            if self.path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages"):
+            if self.path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/ocr"):
                 self._json(404, {"error": {"message": "not found", "type": "not_found"}})
                 return
             if not self._authorized():
@@ -749,6 +751,54 @@ def serve_http(
                         f"unknown model {requested_model!r}; use the model ID "
                         f"returned by GET /v1/models (currently {model_id!r})"
                     )
+                if self.path == "/v1/ocr":
+                    encoded = body.get("file_base64")
+                    if not isinstance(encoded, str) or not encoded:
+                        raise ValueError("file_base64 must be a non-empty base64 string")
+                    if len(encoded) > 90 * 1024 * 1024:
+                        raise ValueError("encoded document exceeds the 64 MiB document limit")
+                    try:
+                        file_data = base64.b64decode(encoded, validate=True)
+                    except (ValueError, binascii.Error):
+                        raise ValueError("file_base64 is not valid base64") from None
+                    document = runtime.ocr_document(
+                        file_data,
+                        filename=str(body.get("filename") or "document"),
+                        mime_type=body.get("mime_type"),
+                        mode=str(body.get("mode", "document")),
+                        instructions=body.get("instructions", ""),
+                        max_tokens=body.get("max_tokens", 4096),
+                        max_pages=body.get("max_pages", 100),
+                        render_dpi=body.get("render_dpi", 180),
+                        context_tokens=body.get("context_tokens"),
+                        max_context_tokens=body.get("max_context_tokens"),
+                    )
+                    result = document.as_dict()
+                    prompt_tokens = sum(page.prompt_tokens for page in document.pages)
+                    completion_tokens = sum(page.completion_tokens for page in document.pages)
+                    prefill_ms = sum(float(page.metrics.get("prefill_ms", 0.0)) for page in document.pages)
+                    decode_ms = sum(float(page.metrics.get("decode_ms", 0.0)) for page in document.pages)
+                    self._json(200, {
+                        "object": "document.ocr",
+                        "model": model_id,
+                        "result": result,
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens,
+                        },
+                    })
+                    telemetry.finish(
+                        model=model_id,
+                        started=started,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        prefill_ms=prefill_ms,
+                        decode_ms=decode_ms,
+                    )
+                    log_model_call(self.path, "complete", started, prompt_tokens, completion_tokens)
+                    recorded = True
+                    return
                 is_anthropic = self.path == "/v1/messages"
                 is_completion = self.path == "/v1/completions"
                 if is_completion:

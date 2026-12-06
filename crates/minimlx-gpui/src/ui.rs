@@ -57,7 +57,7 @@ use serde::Deserialize;
 use super::backend::{
     Backend, ContextBenchmarkOptions, IncompleteDownload, ModelEntry, ModelInferenceOptions,
     ModelSearchResult, ModelSearchSort, ModelSearchSortDirection, model_display_name,
-    sort_model_search_results, validate_external_model_directory,
+    sort_model_search_results, validate_external_model_directory, is_layout_model_dir,
 };
 use super::gpu_telemetry::GpuTelemetry;
 use serde_json::Value;
@@ -127,6 +127,16 @@ fn tr(language: &str, source: &str) -> String {
         "Inference defaults" => "推理默认值",
         "Startup" => "启动",
         "Storage" => "存储",
+        "Layout detection · select in OCR model settings" => "布局检测 · 在 OCR 模型设置中选择",
+        "Auxiliary models are attached from a target model's configuration." => "请在主模型的配置页面选择配套模型。",
+        "Document OCR" => "文档 OCR",
+        "Layout detection" => "布局检测",
+        "Automatic · model defaults" => "自动 · 使用模型默认配置",
+        "Off · whole-page recognition" => "关闭 · 整页识别",
+        "Automatic uses the model’s own pipeline. MiniCPM-OCR recognizes whole pages by default." => "自动使用模型自身的处理流程。MiniCPM-OCR 默认进行整页识别。",
+        "Optional: download HashNuke/pp-doclayout-v3-mlx from Models to enable region recognition." => "如需分区域识别，可在模型页面下载 HashNuke/pp-doclayout-v3-mlx 后选择。",
+        "The selected layout model is not installed" => "所选布局模型未安装",
+        "Not installed" => "未安装",
         "Logs" => "日志",
         "System logs" => "系统日志",
         "Refresh logs" => "刷新日志",
@@ -664,8 +674,9 @@ fn tr_operation(language: &str, message: &str) -> String {
     tr(language, message)
 }
 
-fn is_speculative_draft_entry(entry: &ModelEntry) -> bool {
-    entry.model_type.as_deref() == Some("qwen3_5_mtp")
+fn is_auxiliary_model_entry(entry: &ModelEntry) -> bool {
+    entry.model_type.as_deref() == Some("pp_doclayout_v3")
+        || entry.model_type.as_deref() == Some("qwen3_5_mtp")
         || entry
             .architecture
             .as_deref()
@@ -1064,7 +1075,7 @@ fn model_settings_saved_message(options: &ModelInferenceOptions) -> String {
                 .unwrap_or(path);
             format!("Model settings saved · MTP enabled ({draft})")
         }
-        None => "Model settings saved · MTP disabled".to_string(),
+        None => "Model settings saved".to_string(),
     }
 }
 
@@ -1404,6 +1415,8 @@ struct MiniMlxApp {
     listen_address_dropdown: Entity<DropdownState<Vec<String>>>,
     model_search_sort_dropdown: Entity<DropdownState<Vec<String>>>,
     model_config_mtp_dropdown: Entity<DropdownState<Vec<MtpDraftOption>>>,
+    model_config_layout_dropdown: Entity<DropdownState<Vec<MtpDraftOption>>>,
+    model_config_layout: String,
     model_config_top_p_slider: Entity<SliderState>,
     benchmark_model_dropdown: Entity<DropdownState<Vec<BenchmarkModelOption>>>,
     benchmark_corpus_dropdown: Entity<DropdownState<Vec<BenchmarkCorpusOption>>>,
@@ -2035,6 +2048,7 @@ impl MiniMlxApp {
                 cx,
             )
         });
+        let model_config_layout_dropdown = cx.new(|cx| DropdownState::new(Vec::<MtpDraftOption>::new(), None, window, cx));
         let model_config_top_p_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -2088,6 +2102,8 @@ impl MiniMlxApp {
             listen_address_dropdown: listen_address_dropdown.clone(),
             model_search_sort_dropdown: model_search_sort_dropdown.clone(),
             model_config_mtp_dropdown: model_config_mtp_dropdown.clone(),
+            model_config_layout_dropdown: model_config_layout_dropdown.clone(),
+            model_config_layout: String::new(),
             model_config_top_p_slider: model_config_top_p_slider.clone(),
             benchmark_model_dropdown: benchmark_model_dropdown.clone(),
             benchmark_corpus_dropdown: benchmark_corpus_dropdown.clone(),
@@ -2215,6 +2231,15 @@ impl MiniMlxApp {
                             cx.notify();
                         });
                     });
+                }
+            },
+        ));
+        app._input_subscriptions.push(cx.subscribe(
+            &model_config_layout_dropdown,
+            |this, _, event: &DropdownEvent<Vec<MtpDraftOption>>, cx| {
+                if let DropdownEvent::Confirm(Some(path)) = event {
+                    this.model_config_layout = path.clone();
+                    cx.notify();
                 }
             },
         ));
@@ -2432,7 +2457,7 @@ impl MiniMlxApp {
             .as_deref()
             .and_then(|path| {
                 self.models.iter().find(|entry| {
-                    same_model_path(&entry.path, path) && !is_speculative_draft_entry(entry)
+                    same_model_path(&entry.path, path) && !is_auxiliary_model_entry(entry)
                 })
             })
             .map(|entry| entry.name.as_str());
@@ -2523,7 +2548,7 @@ impl MiniMlxApp {
         }
         let is_runnable_model = |path: &str| {
             self.models.iter().any(|entry| {
-                same_model_path(&entry.path, path) && !is_speculative_draft_entry(entry)
+                same_model_path(&entry.path, path) && !is_auxiliary_model_entry(entry)
             })
         };
         let model_path = if self.loaded_model.as_deref().is_some_and(is_runnable_model) {
@@ -4050,7 +4075,7 @@ impl MiniMlxApp {
                     .loaded_model
                     .as_deref()
                     .is_some_and(|path| same_model_path(path, &model.path));
-                let is_draft = is_speculative_draft_entry(model);
+                let is_draft = is_auxiliary_model_entry(model);
                 let model_name_lower = model.name.to_ascii_lowercase();
                 pane.child(
                     div()
@@ -4160,11 +4185,13 @@ impl MiniMlxApp {
                                 .unwrap_or_else(|| quantization.clone());
                             tags.child(Tag::secondary().small().child(label))
                         })
-                        .when(is_speculative_draft_entry(model), |tags| {
+                        .when(is_auxiliary_model_entry(model), |tags| {
                             tags.child(
                                 pastel_warning_tag().child(tr(
                                     &self.settings.language,
-                                    if model
+                                    if model.model_type.as_deref() == Some("pp_doclayout_v3") {
+                                        "Layout detection"
+                                    } else if model
                                         .architecture
                                         .as_deref()
                                         .is_some_and(|a| a.to_ascii_lowercase().contains("dflash"))
@@ -4323,7 +4350,7 @@ impl MiniMlxApp {
             .loaded_model
             .as_deref()
             .is_some_and(|path| same_model_path(path, &entry.path));
-        let is_draft = is_speculative_draft_entry(entry);
+        let is_draft = is_auxiliary_model_entry(entry);
         let path = entry.path.clone();
         let name = entry.name.clone();
         let model_options = model_inference_options_for_path(&self.settings, &entry.path).cloned();
@@ -4478,7 +4505,7 @@ impl MiniMlxApp {
                         .text_color(rgb(SECONDARY))
                         .child(tr(
                             &self.settings.language,
-                            "Draft checkpoints are attached from a target model's configuration.",
+                            "Auxiliary models are attached from a target model's configuration.",
                         )),
                 )
             })
@@ -4509,6 +4536,7 @@ impl MiniMlxApp {
                         .map(|path| format!("dflash::{path}"))
                 })
                 .unwrap_or_default();
+            self.model_config_layout = options.ocr_layout_model.unwrap_or_default();
             self.model_config_alias = options.alias.unwrap_or_default();
             self.model_config_max_tokens = options
                 .max_tokens
@@ -4614,6 +4642,20 @@ impl MiniMlxApp {
         self.model_config_mtp_dropdown.update(cx, |dropdown, cx| {
             dropdown.set_items(draft_options, window, cx);
             dropdown.set_selected_value(&selected_draft, window, cx);
+        });
+        let mut layouts = vec![
+            MtpDraftOption { title: tr(&self.settings.language, "Automatic · model defaults"), path: String::new() },
+            MtpDraftOption { title: tr(&self.settings.language, "Off · whole-page recognition"), path: "off".into() },
+        ];
+        layouts.extend(self.models.iter().filter(|m| is_layout_model_dir(Path::new(&m.path)))
+            .map(|m| MtpDraftOption { title: m.name.clone(), path: m.path.clone() }));
+        if !self.model_config_layout.is_empty() && !layouts.iter().any(|m| m.path == self.model_config_layout) {
+            layouts.push(MtpDraftOption { title: format!("{} ({})", self.model_config_layout, tr(&self.settings.language, "Not installed")), path: self.model_config_layout.clone() });
+        }
+        let selected_layout = self.model_config_layout.clone();
+        self.model_config_layout_dropdown.update(cx, |dropdown, cx| {
+            dropdown.set_items(layouts, window, cx);
+            dropdown.set_selected_value(&selected_layout, window, cx);
         });
         self.page = Page::ModelConfiguration;
         cx.notify();
@@ -4726,7 +4768,7 @@ impl MiniMlxApp {
             self.model_config_repetition_penalty.clone(), self.model_config_min_p.clone(),
             self.model_config_presence_penalty.clone(), self.model_config_frequency_penalty.clone(),
             self.model_config_expert_cache_gb.clone(), self.model_config_force_sampling.to_string(),
-            self.model_config_chat_template_kwargs.clone(), self.model_config_mtp_draft.clone(),
+            self.model_config_chat_template_kwargs.clone(), self.model_config_mtp_draft.clone(), self.model_config_layout.clone(),
         ]
     }
 
@@ -4905,7 +4947,12 @@ impl MiniMlxApp {
                             "Presence and frequency penalties must be between -2 and 2".into()
                         );
                     }
+                    if !this.model_config_layout.is_empty() && this.model_config_layout != "off"
+                        && !is_layout_model_dir(Path::new(&this.model_config_layout)) {
+                        return Err(tr(&this.settings.language, "The selected layout model is not installed"));
+                    }
                     Ok(ModelInferenceOptions {
+                        ocr_layout_model: (!this.model_config_layout.is_empty()).then(|| this.model_config_layout.clone()),
                         alias,
                         max_tokens,
                         max_context_tokens,
@@ -5035,6 +5082,10 @@ impl MiniMlxApp {
                 this.model_config_expert_cache_gb.clear();
                 this.model_config_force_sampling = false;
                 this.model_config_chat_template_kwargs.clear();
+                this.model_config_layout.clear();
+                this.model_config_layout_dropdown.update(cx, |dropdown, cx| {
+                    dropdown.set_selected_value(&String::new(), window, cx);
+                });
                 this.model_config_mtp_draft.clear();
                 this.model_config_mtp_dropdown.update(cx, |dropdown, cx| {
                     dropdown.set_selected_value(&String::new(), window, cx);
@@ -5159,6 +5210,12 @@ impl MiniMlxApp {
                 .flex()
                 .flex_col()
                 .gap_4()
+                .child(model_configuration_panel(vec![
+                    model_configuration_heading(&self.settings.language, "Document OCR", "Automatic uses the model’s own pipeline. MiniCPM-OCR recognizes whole pages by default.", gpui_component::IconName::Settings2),
+                    form_field().label(tr(&self.settings.language, "Layout detection"))
+                        .child(Dropdown::new(&self.model_config_layout_dropdown).with_size(gpui_component::Size::Small).w_full()).into_any_element(),
+                    div().text_size(px(12.0)).text_color(rgb(MUTED)).child(tr(&self.settings.language, "Optional: download HashNuke/pp-doclayout-v3-mlx from Models to enable region recognition.")).into_any_element(),
+                ]))
                 .child(model_configuration_panel(vec![
                     self.model_settings_row("Expert cache (GB)", "model-config-expert-cache", "Leave blank to use the model's default. Applies to SSD expert offload after reload.", cx).into_any_element(),
                 ]))
@@ -5485,14 +5542,16 @@ impl MiniMlxApp {
         selected: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let is_draft = is_speculative_draft_entry(entry);
+        let is_draft = is_auxiliary_model_entry(entry);
         let is_loaded = self
             .loaded_model
             .as_deref()
             .is_some_and(|path| same_model_path(path, &entry.path));
         let model_name_lower = entry.name.to_ascii_lowercase();
         let subtitle = if is_draft {
-            if entry
+            if entry.model_type.as_deref() == Some("pp_doclayout_v3") {
+                tr(&self.settings.language, "Layout detection")
+            } else if entry
                 .architecture
                 .as_deref()
                 .is_some_and(|a| a.to_ascii_lowercase().contains("dflash"))
@@ -5617,8 +5676,10 @@ impl MiniMlxApp {
             .loaded_model
             .as_deref()
             .is_some_and(|path| same_model_path(path, &entry.path));
-        let is_speculative_draft = is_speculative_draft_entry(entry);
-        let draft_description = if entry
+        let is_speculative_draft = is_auxiliary_model_entry(entry);
+        let draft_description = if entry.model_type.as_deref() == Some("pp_doclayout_v3") {
+            "Layout detection · select in OCR model settings"
+        } else if entry
             .architecture
             .as_deref()
             .is_some_and(|architecture| architecture.to_ascii_lowercase().contains("dflash"))
@@ -7741,7 +7802,7 @@ impl MiniMlxApp {
         let model_options = self
             .models
             .iter()
-            .filter(|model| !is_speculative_draft_entry(model))
+            .filter(|model| !is_auxiliary_model_entry(model))
             .map(|model| BenchmarkModelOption {
                 title: format!("{}  ·  {}", model.name, format_bytes(model.size_bytes)),
                 path: model.path.clone(),
@@ -7935,7 +7996,7 @@ impl MiniMlxApp {
             .as_ref()
             .filter(|path| {
                 self.models.iter().any(|model| {
-                    same_model_path(&model.path, path) && !is_speculative_draft_entry(model)
+                    same_model_path(&model.path, path) && !is_auxiliary_model_entry(model)
                 })
             })
             .cloned()
@@ -9359,7 +9420,7 @@ impl Render for MiniMlxApp {
         let benchmark_models = self
             .models
             .iter()
-            .filter(|model| !is_speculative_draft_entry(model))
+            .filter(|model| !is_auxiliary_model_entry(model))
             .map(|model| BenchmarkModelOption {
                 title: model.name.clone(),
                 path: model.path.clone(),

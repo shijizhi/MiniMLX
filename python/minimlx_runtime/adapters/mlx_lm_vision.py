@@ -205,27 +205,44 @@ class MLXLMVisionAdapter(StandardTextAdapter):
         import numpy as np
 
         images = []
-        for part in image_parts:
-            value = image_input(part)
-            if isinstance(value, str) and value.startswith(("http://", "https://")):
-                value = self._read_remote_image(value)
-            if isinstance(value, str):
-                image = self._load_processor_image(value)
-            elif isinstance(value, io.BytesIO):
-                image = self._load_processor_image(value)
-            else:
-                image = np.asarray(value.convert("RGB"))
-            images.append(image)
-
         semantic_digest = hashlib.sha256()
-        semantic_digest.update(str(self.descriptor.model_dir).encode())
-        for image in images:
-            pixels = np.asarray(image)
-            semantic_digest.update(str(pixels.shape).encode())
-            semantic_digest.update(str(pixels.dtype).encode())
-            semantic_digest.update(pixels.tobytes())
+        try:
+            for part in image_parts:
+                value = image_input(part)
+                if isinstance(value, str) and value.startswith(("http://", "https://")):
+                    value = self._read_remote_image(value)
+                if isinstance(value, str):
+                    image = self._load_processor_image(value)
+                elif isinstance(value, io.BytesIO):
+                    try:
+                        image = self._load_processor_image(value)
+                    finally:
+                        value.close()
+                else:
+                    try:
+                        with value.convert("RGB") as rgb_image:
+                            image = np.asarray(rgb_image).copy()
+                    finally:
+                        close = getattr(value, "close", None)
+                        if callable(close):
+                            close()
+                images.append(image)
 
-        prompt, media_inputs = self.processor(prompt, images=images)
+            semantic_digest.update(str(self.descriptor.model_dir).encode())
+            for image in images:
+                pixels = np.asarray(image)
+                semantic_digest.update(str(pixels.shape).encode())
+                semantic_digest.update(str(pixels.dtype).encode())
+                semantic_digest.update(pixels.tobytes())
+            prompt, media_inputs = self.processor(prompt, images=images)
+        finally:
+            # Some MLX-LM processors return arrays backed by eagerly decoded
+            # pixels, so release the source PIL handles as soon as preprocessing
+            # has completed. NumPy inputs have no close method.
+            for image in images:
+                close = getattr(image, "close", None)
+                if callable(close):
+                    close()
         prompt_tokens = list(self.tokenizer.encode(prompt, add_special_tokens=False))
         import mlx.core as mx
 
@@ -237,6 +254,9 @@ class MLXLMVisionAdapter(StandardTextAdapter):
                     raise ValueError("context limits must be positive")
                 prompt_tokens = prompt_tokens[-limit:]
                 input_embeddings = input_embeddings[-limit:]
+        align_positions = getattr(self.model, "set_multimodal_prompt_tokens", None)
+        if callable(align_positions):
+            align_positions(prompt_tokens)
         return prompt_tokens, input_embeddings, semantic_digest.hexdigest()
 
     @staticmethod

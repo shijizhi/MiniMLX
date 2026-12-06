@@ -969,6 +969,38 @@ def builtin_provider_registry() -> ProviderRegistry:
                 priority=120,
             ),
             AdapterRegistration(
+                name="minicpm-ocr-tokenizer-component",
+                roles=frozenset({AdapterRole.COMPONENT}),
+                component_kind=ComponentKind.TOKENIZER,
+                families=("minicpm_ocr",),
+                required_dependencies=frozenset({"mlx-lm"}),
+                priority=160,
+            ),
+            AdapterRegistration(
+                name="minicpm-ocr-text-weights-component",
+                roles=frozenset({AdapterRole.COMPONENT}),
+                component_kind=ComponentKind.TEXT_WEIGHTS,
+                families=("minicpm_ocr",),
+                required_dependencies=frozenset({"mlx-lm"}),
+                priority=160,
+            ),
+            AdapterRegistration(
+                name="minicpm-ocr-processor-component",
+                roles=frozenset({AdapterRole.COMPONENT}),
+                component_kind=ComponentKind.PROCESSOR,
+                families=("minicpm_ocr",),
+                required_dependencies=frozenset({"mlx-lm"}),
+                priority=160,
+            ),
+            AdapterRegistration(
+                name="minicpm-ocr-vision-encoder-component",
+                roles=frozenset({AdapterRole.COMPONENT}),
+                component_kind=ComponentKind.VISION_ENCODER,
+                families=("minicpm_ocr",),
+                required_dependencies=frozenset({"mlx-lm"}),
+                priority=160,
+            ),
+            AdapterRegistration(
                 name="mlx-lm-tokenizer-component",
                 roles=frozenset({AdapterRole.COMPONENT}),
                 component_kind=ComponentKind.TOKENIZER,
@@ -1032,6 +1064,28 @@ def builtin_provider_registry() -> ProviderRegistry:
                 families=("gemma4_unified",),
                 required_dependencies=frozenset({"mlx-lm"}),
                 priority=150,
+            ),
+            AdapterRegistration(
+                name="minicpm-ocr-mlx-lm",
+                roles=frozenset(
+                    {AdapterRole.TASK, AdapterRole.FAMILY, AdapterRole.BACKEND}
+                ),
+                tasks=frozenset({ModelTask.GENERATION}),
+                input_modalities=frozenset({Modality.TEXT, Modality.IMAGE}),
+                output_modalities=frozenset({Modality.TEXT}),
+                families=("minicpm_ocr",),
+                backend="minicpm-ocr-mlx-lm-runtime",
+                required_components=frozenset(
+                    {
+                        ComponentKind.TOKENIZER,
+                        ComponentKind.TEXT_WEIGHTS,
+                        ComponentKind.PROCESSOR,
+                        ComponentKind.VISION_ENCODER,
+                    }
+                ),
+                required_dependencies=frozenset({"mlx-lm"}),
+                supports_streaming=True,
+                priority=165,
             ),
             AdapterRegistration(
                 name="mlx-lm-vision",
@@ -1658,8 +1712,8 @@ def _describe_components(path: Path, config: dict) -> tuple:
         if any(
             token in names
             for token in (
-                "visual", "vision.", "vision_", "vision_model", "image_encoder",
-                "image_tower", "patch_embed",
+                "visual", "vision.", "vision_", "vision_model", "vision_tower.",
+                "vpm.", "vit_merger.", "image_encoder", "image_tower", "patch_embed",
             )
         ):
             roles.append(ComponentKind.VISION_ENCODER)

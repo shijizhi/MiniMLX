@@ -10,6 +10,7 @@ _EXPORTS = {
     "DeepSeek41MLXLmAdapter": ".deepseek41_mlx_lm",
     "Gemma4UnifiedAdapter": ".gemma4_unified",
     "MLXLMVisionAdapter": ".mlx_lm_vision",
+    "MiniCPMOCRAdapter": ".minicpm_ocr",
     "Qwen25VLAdapter": ".qwen25_vl",
     "Qwen35Adapter": ".qwen35",
     "Qwen4VLAdapter": ".qwen4_vl",

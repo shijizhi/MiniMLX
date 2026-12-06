@@ -65,6 +65,10 @@ Start a local inference service with a click and connect applications that suppo
 
 Use your local models for chat, coding, or your own projects while managing the service from one familiar interface. The address, port, and optional authentication are configurable in Settings.
 
+### Extract text from documents
+
+The local API can transcribe PDF and image documents page by page through a loaded vision-capable model, returning ordered Markdown for documents, tables, or formulas. See the [document OCR guide](docs/ocr.md) for the request format and current capabilities.
+
 ### Everything at a glance
 
 See the active model, service state, requests, token throughput, memory use, and GPU activity in the overview. When you need more detail, inspect model information or run a performance test without leaving the app.
@@ -121,3 +125,5 @@ If you enable API authentication, include your configured key as a Bearer token.
 ## License
 
 MiniMLX is open source under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for third-party attribution.
+
+Qwen4-35B-A3B text inference is now available with [`mlx-community/Qwen4-35B-A3B-4bit-text`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit-text). See [support details](docs/qwen4-moe.md).
