@@ -851,6 +851,19 @@ impl Backend {
         let config = fs::read_to_string(source.join("config.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        if config.as_ref().and_then(|c| c.get("model_type")).and_then(Value::as_str) == Some("qwen4_moe") {
+            let prepared = Command::new(&self.python).current_dir(&self.root)
+                .env("PYTHONPATH", self.root.join("python"))
+                .args(["-m", "minimlx_runtime.qwen4_moe_offload", model_path]).output()
+                .map_err(|e| format!("Could not prepare PLE paging: {e}"))?;
+            if !prepared.status.success() {
+                return Err(format!("PLE paging preparation failed: {}", String::from_utf8_lossy(&prepared.stderr)));
+            }
+            let view = source.join(".minimlx-ple").to_string_lossy().into_owned();
+            if self.ensure_memory_budget(&view, options, context, replaces_loaded_model).is_ok() {
+                return Ok(view);
+            }
+        }
         let supports_paging = config.as_ref().is_some_and(supports_ssd_paging_config);
         if !supports_paging {
             return Err(full_memory_error);
@@ -1822,14 +1835,14 @@ impl Backend {
             let default_cache = fs::read_to_string(Path::new(model_path).join("config.json"))
                 .ok().and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .and_then(|v| v.get("model_type").and_then(Value::as_str).map(str::to_owned))
-                .map_or(12.0, |kind| if kind == "qwen3_5_moe" { 2.0 } else { 12.0 });
+                .map_or(12.0, |kind| if matches!(kind.as_str(), "qwen3_5_moe" | "qwen4_moe") { 2.0 } else { 12.0 });
             let cache_gb = model_options
                 .and_then(|options| options.expert_cache_gb)
                 .unwrap_or(default_cache);
-            paging_working_memory = (cache_gb * 1_000_000_000.0) as u64;
+            paging_working_memory = (cache_gb * GIB as f32) as u64;
             paging_working_memory = paging_working_memory
                 .saturating_add(required.saturating_sub(estimate_model_weight_memory(model_path)));
-            required = required.saturating_add((cache_gb * 1_000_000_000.0) as u64);
+            required = required.saturating_add((cache_gb * GIB as f32) as u64);
         }
         let mut draft_working_memory = 0_u64;
         if let Some(options) = model_options {
@@ -2278,6 +2291,7 @@ fn discover_model_directories(configured_roots: &[PathBuf]) -> Vec<PathBuf> {
                         && !path.file_name().is_some_and(|n| {
                             n.to_string_lossy().starts_with(".minimlx-ssd")
                                 || n.to_string_lossy().starts_with(".minimlx-mtp")
+                                || n.to_string_lossy().starts_with(".minimlx-ple")
                         })
                     {
                         candidates.push(path.clone());
@@ -2939,7 +2953,7 @@ fn paged_external_ple_bytes(root: &Path) -> Option<u64> {
 pub(crate) fn supports_ssd_paging_config(config: &Value) -> bool {
     let kind = config.get("model_type").and_then(Value::as_str);
     let text = config.get("text_config").unwrap_or(config);
-    kind == Some("qwen4_exp") || (kind == Some("qwen3_5_moe")
+    matches!(kind, Some("qwen4_exp" | "qwen4_moe")) || (kind == Some("qwen3_5_moe")
         && text.get("num_experts").and_then(Value::as_u64) == Some(256)
         && text.get("hidden_size").and_then(Value::as_u64) == Some(2048)
         && text.get("num_hidden_layers").and_then(Value::as_u64) == Some(40))
@@ -2973,6 +2987,10 @@ fn estimate_model_weight_memory(model_path: &str) -> u64 {
             .filter_map(|path| fs::metadata(path).ok().map(|metadata| metadata.len()))
             .sum()
     };
+    let ple_only_external = fs::read_to_string(root.join(".minimlx-ple-ready")).ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("external_bytes").and_then(Value::as_u64)).unwrap_or(0).min(weight_size);
+    let weight_size = weight_size.saturating_sub(ple_only_external);
     let resident_size = weight_size.saturating_sub(
         if root.join("offload_index.json").is_file() {
             paged_external_ple_bytes(root).unwrap_or(0)
@@ -3418,6 +3436,8 @@ mod model_discovery_tests {
         // Only the declared full attention layer contributes a growing KV cache.
         assert_eq!(estimate_model_runtime_memory(&path, 8) - estimate_model_runtime_memory(&path, 0), 8 * 2 * 256 * 4 * 3 / 2);
         assert!(super::estimate_model_weight_memory(&path) + super::memory_headroom(64 * super::GIB) < 36 * super::GIB);
+        fs::write(model.join(".minimlx-ple-ready"), format!("{{\"external_bytes\":{}}}", 10 * super::GIB)).unwrap();
+        assert_eq!(super::estimate_model_weight_memory(&path), 21 * super::GIB);
         fs::remove_dir_all(model).unwrap();
     }
 

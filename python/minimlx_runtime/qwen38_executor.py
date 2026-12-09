@@ -278,9 +278,10 @@ def _is_expert_tensor(name: str) -> bool:
     )
 
 
-def _install_paged_ple_constructor(manifest_path):
+def _install_paged_ple_constructor(manifest_path, qwen4_layers=None):
     """Construct upstream Qwen4 layers without allocating their enormous PLE tables."""
-    from mlx_lm.models.qwen4_exp import layers as qwen4_layers
+    if qwen4_layers is None:
+        from mlx_lm.models.qwen4_exp import layers as qwen4_layers
     from .ple_offload import QuantizedPLEStore, _PagedPLEHead
 
     mx = __import__("mlx.core", fromlist=["core"])
@@ -357,9 +358,12 @@ def load_qwen38_offload_model(
     config = load_config(root)
     config_text = config.get("text_config") or config
     ple_storage = config_text.get("ple_storage") or config.get("ple_storage")
-    qwen4_exp = config.get("model_type") == "qwen4_exp"
+    qwen4_exp = config.get("model_type") in {"qwen4_exp", "qwen4_moe"}
     expert_module = "switch_mlp" if qwen4_exp else "experts"
-    model_class, model_args_class = _get_classes(config)
+    if config.get("model_type") == "qwen4_moe":
+        from .qwen4_moe import Model as model_class, ModelArgs as model_args_class
+    else:
+        model_class, model_args_class = _get_classes(config)
     weights: dict[str, Any] = {}
     resident_files = sorted(glob.glob(str(root / "resident-*.safetensors")))
     weight_files = resident_files or sorted(glob.glob(str(root / "model*.safetensors")))
@@ -379,9 +383,9 @@ def load_qwen38_offload_model(
             for name, spec in header.items():
                 if name == "__metadata__":
                     continue
-                if _is_expert_tensor(name):
+                if session is not None and (_is_expert_tensor(name) or ".mlp.switch_mlp." in name):
                     continue
-                if ple_storage and ".ngram_embedding.shards." in name:
+                if ple_storage and ".ngram_embedding." in name:
                     # The row store supplies these tensors. Loading even one
                     # resident shard would defeat the PLE paging path.
                     continue
@@ -405,7 +409,9 @@ def load_qwen38_offload_model(
         manifest_path = (root / ple_storage["manifest"]).resolve(strict=True)
         with _QWEN38_LOAD_LOCK:
             ngram_cls, original_init, paged_init, ple_store = (
-                _install_paged_ple_constructor(manifest_path)
+                _install_paged_ple_constructor(manifest_path,
+                    __import__("minimlx_runtime.qwen4_moe.layers", fromlist=["layers"])
+                    if config.get("model_type") == "qwen4_moe" else None)
             )
             ngram_cls.__init__ = paged_init
             try:
@@ -421,7 +427,7 @@ def load_qwen38_offload_model(
     layers = getattr(getattr(model, "model", model), "layers", ())
     for layer_index, layer in enumerate(layers):
         mlp = getattr(layer, "mlp", None)
-        if mlp is None or not hasattr(mlp, "switch_mlp"):
+        if session is None or mlp is None or not hasattr(mlp, "switch_mlp"):
             continue
         mlp.switch_mlp = LazySwitchGLU(
             session,
@@ -465,7 +471,7 @@ def load_qwen38_offload_model(
             class_predicate=class_predicate,
         )
     model.eval()
-    model.load_weights(list(weights.items()), strict=False)
+    model.load_weights(list(weights.items()), strict=config.get("model_type") == "qwen4_moe")
     tokenizer = load_tokenizer(
         root,
         tokenizer_config,

@@ -17,9 +17,9 @@ def prepare(source: Path) -> Path:
                   and text.get("num_experts") == 256
                   and text.get("hidden_size") == 2048
                   and text.get("num_hidden_layers") == 40)
-    if config.get("model_type") != "qwen4_exp" and not qwen35_moe:
+    if config.get("model_type") not in {"qwen4_exp", "qwen4_moe"} and not qwen35_moe:
         raise ValueError("SSD preparation supports Qwen Flash Next and Qwen3.5/3.6 35B-A3B MLX checkpoints")
-    if config.get("model_type") == "qwen4_exp":
+    if config.get("model_type") in {"qwen4_exp", "qwen4_moe"}:
         from .qwen4_paging import prepare_qwen4_ssd_checkpoint
 
         return prepare_qwen4_ssd_checkpoint(source)

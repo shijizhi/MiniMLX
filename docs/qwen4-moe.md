@@ -15,8 +15,8 @@ and the official MLX-LM PR #2140 target implementation. MiniMLX retains its
 existing MLX-LM dependency pin for Inkling compatibility and calls that loader
 with the scoped upstream Qwen4 classes. MLX >=0.32.5 is required.
 
-MTP, image/video input, and SSD paging for this new identity are not enabled
-by this initial route. Existing Qwen4-Exp implementations remain separate.
+MTP and image/video input for this new identity are not enabled
+by this route. Existing Qwen4-Exp implementations remain separate.
 Do not use a multimodal or MTP checkpoint as a substitute for the text conversion.
 
 For a direct development smoke test after downloading through the UI:
@@ -36,3 +36,30 @@ small synthetic checks verify routing and cache/loader behavior only.
 Sources:
 - https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit-text
 - https://github.com/ml-explore/mlx-lm/pull/2140
+
+## Automatic SSD loading
+
+The desktop tries ordinary resident loading first. If the memory budget cannot
+fit the full model, it prepares `.minimlx-ple`: hard links to the source shards
+and a row-store manifest. The loader reads only non-PLE tensor ranges and fetches
+quantized PLE rows on demand. Group-64 affine PLE tables are supported.
+
+If that still cannot fit, it prepares the managed `.minimlx-ssd` expert store
+and pages both the PLE table and routed experts. The Qwen4-MoE expert cache
+defaults to 2 GiB for this low-memory path; the model's expert-cache setting
+can override it. The memory guard includes the cache and macOS reserve and
+refuses loading if the combined working set still does not fit. PLE-only
+paging does not use an expert cache. These managed directories are excluded
+from the model inventory and are removed with their parent model.
+
+The original weights remain intact. PLE views consume little extra disk space;
+expert repacking requires additional disk space for resident and expert tensors.
+
+Run the small-model parity check without downloading any weights:
+
+```bash
+PYTHONPATH=python .venv/bin/python tools/check_qwen4_moe_paging.py
+```
+
+This checks strict quantized loading, PLE-only and combined paging, and cached
+decoding. It does not establish full-model throughput on a low-memory Mac.

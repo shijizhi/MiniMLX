@@ -11,7 +11,7 @@ from typing import Iterable
 
 
 _EXPERT = re.compile(
-    r"^language_model\.model\.layers\.(\d+)\.mlp\.switch_mlp\."
+    r"^(?:language_model\.)?model\.layers\.(\d+)\.mlp\.switch_mlp\."
     r"(gate_proj|up_proj|down_proj)\.(weight|scales|biases)$"
 )
 _PROJECTIONS = {"gate_proj", "up_proj", "down_proj"}
@@ -72,7 +72,7 @@ def prepare_qwen4_ssd_checkpoint(source: str | Path) -> Path:
     if destination.exists():
         raise FileExistsError(f"SSD copy already exists: {destination}")
     config = json.loads((source / "config.json").read_text())
-    if config.get("model_type") != "qwen4_exp":
+    if config.get("model_type") not in {"qwen4_exp", "qwen4_moe"}:
         raise ValueError("MiniMLX Qwen4 repacking requires model_type=qwen4_exp")
     index_path = source / "model.safetensors.index.json"
     index = json.loads(index_path.read_text())
@@ -122,11 +122,11 @@ def prepare_qwen4_ssd_checkpoint(source: str | Path) -> Path:
         if match:
             layer, projection, parameter = int(match.group(1)), match.group(2), match.group(3)
             expert_layers.setdefault(layer, {})[(projection, parameter)] = record
-        elif ".ngram_embedding.shards." not in name:
+        elif ".ngram_embedding." not in name:
             resident.append((name, *record))
     if not expert_layers:
         raise ValueError("no Qwen4-Exp stacked switch_mlp expert tensors were found")
-    has_ple = any(".ngram_embedding.shards." in name for name in records)
+    has_ple = any(".ngram_embedding." in name for name in records)
     if has_ple:
         # The managed checkpoint omits these large tensors from resident
         # shards. Refuse to produce a model that would silently run with an

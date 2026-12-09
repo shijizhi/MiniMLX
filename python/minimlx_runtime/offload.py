@@ -351,7 +351,7 @@ def build_paged_expert_index(model_root: str | Path) -> Path:
     model_type = ""
     if config_path.is_file():
         model_type = json.loads(config_path.read_text()).get("model_type", "")
-    module_name = "switch_mlp" if model_type == "qwen4_exp" else "experts"
+    module_name = "switch_mlp" if model_type in {"qwen4_exp", "qwen4_moe"} else "experts"
     expert_dir = root / "experts"
     if not expert_dir.is_dir():
         raise FileNotFoundError(f"missing paged expert directory: {expert_dir}")

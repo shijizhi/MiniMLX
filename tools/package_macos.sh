@@ -102,7 +102,12 @@ cp -R "$ROOT/licenses" "$RES/licenses"
     exit 1
 }
 cp -R "$WORK/python" "$RES/runtime"
-cp -R "$ROOT/python" "$RES/python"
+# Package committed runtime sources only, excluding unrelated local experiments.
+mkdir -p "$RES/python"
+while IFS= read -r -d '' source_file; do
+    mkdir -p "$RES/$(dirname "$source_file")"
+    cp "$ROOT/$source_file" "$RES/$source_file"
+done < <(git -C "$ROOT" ls-files -z -- python)
 cp -R "$ROOT/Resources/BenchmarkCorpus" "$RES/Resources/BenchmarkCorpus"
 cp "$ROOT/tools/benchmark_context_matrix.py" "$RES/tools/"
 find "$RES/python" -type d -name __pycache__ -prune -exec rm -rf {} +

@@ -1,24 +1,24 @@
-# MiniMLX v0.1.4 — Qwen4-35B-A3B text support
+# MiniMLX 0.1.5 — Qwen4 SSD memory expansion
 
-Run Qwen4-35B-A3B locally on your Apple Silicon Mac with MiniMLX.
+Qwen4-35B-A3B text models can now use SSD-backed loading when unified memory is insufficient.
 
-- Added ordinary-loading text inference for `mlx-community/Qwen4-35B-A3B-4bit-text`, using the official MLX-LM Qwen4 implementation.
-- Corrected Qwen4 memory admission estimates: count checkpoint tensors separately from loader workspace and account for hybrid attention when estimating context cache memory.
-- Updated the bundled MLX runtime to 0.32.5 while retaining the existing Inkling-compatible MLX-LM dependency.
-- Added MiniCPM-OCR document recognition and optional layout-model configuration under advanced model settings. End-to-end OCR models keep their native page-level defaults.
+- Keep ordinary loading when the complete model fits in memory.
+- When it does not fit, first move the PLE embedding table to SSD and read only the required rows.
+- If more memory must be saved, page routed experts as well. The low-memory Qwen4-MoE expert cache defaults to 2 GiB and can be adjusted in model settings.
+- Support the group-64 affine PLE layout used by `mlx-community/Qwen4-35B-A3B-4bit-text`.
+- Preserve the public API model name when using a managed PLE view, and keep managed views out of the model inventory.
+- Include expert-cache memory in loading estimates using the same units as the runtime.
 
-## Getting started
+## Install
 
-Download the signed and Apple-notarized `MiniMLX-0.1.4-arm64.dmg`, open it, and drag MiniMLX into Applications. An Apple Silicon Mac is required; model weights are downloaded separately.
+Download `MiniMLX-0.1.5-arm64.dmg`, open it, and drag MiniMLX into Applications. The Apple Silicon installation image is signed and Apple-notarized. Model weights are downloaded separately.
 
-For Qwen4, download **mlx-community/Qwen4-35B-A3B-4bit-text** from Models. Start with a 4K context and 512 output tokens. For a short response, set chat template parameters to `{"enable_thinking": false}`.
-
-This release adds **text inference with ordinary loading** for the new Qwen4-MoE identity. It does not yet enable its MTP, image/video input, or SSD paging. The text checkpoint contains about 29.1 GiB of weights; runtime and context memory are additional.
+Use `mlx-community/Qwen4-35B-A3B-4bit-text` from Models. MiniMLX chooses the loading mode automatically. PLE-only views reuse source files through hard links; combined expert paging requires additional disk space. A smaller-memory machine still needs enough RAM for resident weights, runtime buffers, context, and the expert cache; SSD paging does not guarantee that every configuration will fit.
 
 ## Validation
 
-Text routing and runtime contract tests passed. A reduced Qwen4 model passed Metal forward computation and cached-decoding consistency checks; memory-estimation regression tests and desktop compilation passed. Full-checkpoint inference and performance have not been independently validated in this release workflow, and no throughput claim is made.
+The desktop's 44 tests and six Python routing/PLE tests passed. A small group-64 quantized Qwen4 model passed strict loading, PLE-only paging, combined PLE/expert paging, and cached-decoding checks. Both paged modes matched the resident prefill output exactly in that fixture. Full 35B inference speed and behavior on a genuinely low-memory Mac have not been measured; this release makes no throughput claim. MTP and image/video input for the new Qwen4-MoE route remain outside this update.
 
 ## 中文
 
-新增 Qwen4-35B-A3B 普通加载文本推理支持，请下载 `mlx-community/Qwen4-35B-A3B-4bit-text`。修正加载时内存开销与混合注意力缓存的预估，避免因过高估算阻止加载。此次支持范围为文本推理，暂不包含新模型的 MTP、视觉和 SSD 分页。
+新增 Qwen4-35B-A3B 文本模型的 SSD 分页加载：内存足够时普通加载，不足时先分页 PLE 嵌入表，仍不足再分页专家权重。低内存模式的专家缓存默认 2GiB，可在模型设置中调整。已通过小型量化模型的严格加载与数值一致性验证；完整 35B 模型在小内存机器上的实际性能尚未实测。

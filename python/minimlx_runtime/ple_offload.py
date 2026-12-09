@@ -14,9 +14,10 @@ from pathlib import Path
 
 import numpy as np
 
-PLE_MARKER = ".ple.ple_embedding.ngram_embedding.shards."
+PLE_MARKER = ".ple.ple_embedding.ngram_embedding."
 _DTYPES = {"U32": np.dtype("<u4"), "BF16": np.dtype("<u2"), "U8": np.dtype("u1")}
 _PLE_LAYOUTS = {
+    (4, 64, "affine"): (("weight", "U32"), ("scales", "BF16"), ("biases", "BF16")),
     (4, 32, "affine"): (("weight", "U32"), ("scales", "BF16"), ("biases", "BF16")),
     (4, 16, "nvfp4"): (("weight", "U32"), ("scales", "U8")),
 }
@@ -141,7 +142,7 @@ def supports_paged_ple(paged: str | Path) -> bool:
         source = paged.parent
         config = json.loads((source / "config.json").read_text())
         index = json.loads((source / "model.safetensors.index.json").read_text())
-        if config.get("model_type") != "qwen4_exp":
+        if config.get("model_type") not in {"qwen4_exp", "qwen4_moe"}:
             return False
         prefixes = {name.rsplit(".", 1)[0] for name in index["weight_map"] if PLE_MARKER in name}
         if not prefixes:
@@ -152,7 +153,7 @@ def supports_paged_ple(paged: str | Path) -> bool:
             for prefix in prefixes
             for params in [quant.get(prefix, quant)]
         }
-        return layouts in ({(4, 32, "affine")}, {(4, 16, "nvfp4")})
+        return bool(layouts) and len(layouts) == 1 and all(layout in _PLE_LAYOUTS for layout in layouts)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return False
 
@@ -304,7 +305,7 @@ class QuantizedPLEStore:
                 (rows[2].astype(np.uint32) << 16).view(np.float32)
             ).astype(mx.bfloat16)
             values = mx.dequantize(
-                packed, scales, biases, group_size=32, bits=4
+                packed, scales, biases, group_size=self._group_size, bits=4
             )
         values = values[mx.array(inverse, dtype=mx.int64)]
         return values.reshape(*ids.shape, self.row_width)
@@ -369,7 +370,7 @@ def prepare_paged_ple_view(paged: str | Path) -> Path:
 
     config = json.loads((paged / "config.json").read_text())
     index = json.loads((source / "model.safetensors.index.json").read_text())
-    if config.get("model_type") != "qwen4_exp" or not any(
+    if config.get("model_type") not in {"qwen4_exp", "qwen4_moe"} or not any(
         PLE_MARKER in name for name in index.get("weight_map", {})
     ):
         raise ValueError("Checkpoint does not contain supported Qwen4 PLE weights")

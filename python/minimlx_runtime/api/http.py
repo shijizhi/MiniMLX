@@ -389,6 +389,8 @@ def _finish_reason(request: InferenceRequest, completion_tokens: int) -> str:
 
 def _public_model_path(runtime: Runtime) -> Path:
     path = Path(getattr(getattr(runtime, "descriptor", None), "model_dir", "minimlx")).expanduser()
+    if path.name == ".minimlx-ple" and (path / ".minimlx-ple-ready").is_file():
+        return path.parent
     if path.name == ".minimlx-ssd" and (path / "offload_index.json").is_file():
         return path.parent
     return path

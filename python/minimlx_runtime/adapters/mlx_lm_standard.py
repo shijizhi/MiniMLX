@@ -213,7 +213,7 @@ class StandardTextAdapter:
         )
         descriptor_root = Path(descriptor.model_dir).expanduser().resolve()
         is_qwen4_paged = (
-            descriptor.model_type.lower() == "qwen4_exp"
+            descriptor.model_type.lower() in {"qwen4_exp", "qwen4_moe"}
             and descriptor_root.name == ".minimlx-ssd"
         )
         source_model_root = (
@@ -285,6 +285,9 @@ class StandardTextAdapter:
                     if supports_paged_ple(paged_root):
                         load_root = prepare_paged_ple_view(paged_root)
                 cache_bytes = _expert_cache_bytes()
+                if descriptor.model_type.lower() == "qwen4_moe" and not os.environ.get("MINIMLX_EXPERT_CACHE_GB"):
+                    cache_bytes = 2 * 1024**3
+
                 self.offload_session = Qwen38OffloadSession.open(
                     paged_root,
                     index_path=build_paged_expert_index(paged_root),
@@ -338,6 +341,14 @@ class StandardTextAdapter:
                 from mlx_lm.utils import load_model, load_tokenizer
                 from ..qwen4_moe import Model, ModelArgs
 
+                if descriptor_root.name == ".minimlx-ple":
+                    from ..qwen38_executor import load_qwen38_offload_model
+                    self.model, self.tokenizer = load_qwen38_offload_model(normal_model_dir, None, tokenizer_config=tokenizer_config)
+                    self._ple_store = getattr(self.model, "_minimlx_ple_store", None)
+                    import mlx.core as mx
+                    mx.eval(self.model.parameters())
+                    self.descriptor = descriptor
+                    return self
                 self.model, config = load_model(
                     Path(normal_model_dir), lazy=lazy, model_config=model_config,
                     get_model_classes=lambda config: (Model, ModelArgs),
