@@ -2826,6 +2826,40 @@ class SupportArchitectureTests(unittest.TestCase):
             "qwen35-dflash-draft-component",
         )
 
+    def test_qwen4_moe_resolves_radixark_dflash2_by_architecture(self):
+        model = descriptor(
+            model_type="qwen4_moe",
+            architecture="Qwen4MoeForConditionalGeneration",
+            metadata={"hidden_size": 2048, "vocab_size": 248320},
+            components=(
+                ArtifactComponent("tokenizer", ComponentKind.TOKENIZER, "tokenizer.json"),
+                ArtifactComponent("weights", ComponentKind.TEXT_WEIGHTS, "model.safetensors"),
+            ),
+            profile=CapabilityProfile(tasks=frozenset({ModelTask.GENERATION})),
+        )
+        draft = descriptor(
+            model_type="qwen3", architecture="DFlash2DraftModel",
+            metadata={"hidden_size": 2048, "vocab_size": 248320},
+            components=(
+                ArtifactComponent("draft", ComponentKind.DRAFT_WEIGHTS, "model.safetensors"),
+                ArtifactComponent("shard", ComponentKind.WEIGHTS_SHARD, "model.safetensors"),
+            ),
+        )
+        request = InferenceRequest(
+            ModelTask.GENERATION, text_request().messages,
+            accelerations=frozenset({Acceleration.DFLASH}),
+        )
+        resolver = CapabilityResolver(builtin_provider_registry())
+        decision, plan = resolver.resolve(model, request, RuntimeEnvironment(
+            backends=frozenset({"mlx-lm", "dflash"}),
+            accelerations=frozenset({Acceleration.DFLASH}),
+            acceleration_components={Acceleration.DFLASH: "/models/radixark-draft"},
+            acceleration_artifacts={Acceleration.DFLASH: draft},
+        ))
+        self.assertEqual(decision.status, SupportStatus.SUPPORTED, decision)
+        self.assertEqual(plan.acceleration_adapters[Acceleration.DFLASH],
+                         "qwen4-moe-dflash-draft-component")
+
     def test_qwen_base_route_and_mtp_require_mlx_lm_not_mlx_vlm(self):
         model = descriptor(
             components=(

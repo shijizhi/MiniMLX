@@ -4,6 +4,7 @@
 
 ## 重要约定
 
+- GitHub Release 标题固定为 `MiniMLX v<版本号>`，例如 `MiniMLX v0.1.6`。标题只包含产品名和版本号；功能、模型名称和优化说明写入发布正文，不追加到标题或正文首行的版本标题。
 - 版本号必须由 `tools/version.py` 统一管理，Rust workspace、Python 包、运行时版本和 DMG 文件名保持一致。
 - 只有准备好正式安装包后才创建并推送版本标签。打包或公证尚未完成时，不要先推标签。
 - `-test` DMG 是 ad-hoc 测试包，不能作为公开发布文件。
@@ -140,7 +141,7 @@ release_version="$(.venv/bin/python tools/version.py)"
 gh release create "v${release_version}" \
   "dist/MiniMLX-${release_version}-arm64.dmg" \
   "dist/MiniMLX-${release_version}-arm64.dmg.sha256" \
-  --title "MiniMLX ${release_version}" \
+  --title "MiniMLX v${release_version}" \
   --notes-file packaging/RELEASE_NOTES.md
 ```
 

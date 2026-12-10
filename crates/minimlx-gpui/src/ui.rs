@@ -748,7 +748,7 @@ fn qwen_dflash_pair_compatible(target_path: &str, draft_path: &str) -> bool {
             .unwrap_or_default()
     )
     .to_ascii_lowercase();
-    if !["qwen3_5", "qwen3_6", "qwen3_8"]
+    if !["qwen3_5", "qwen3_6", "qwen3_8", "qwen4_moe"]
         .iter()
         .any(|family| target_type.starts_with(family))
         || !draft_facts.contains("dflash")
@@ -10276,6 +10276,22 @@ impl AssetSource for MiniMlxAssets {
 #[cfg(test)]
 mod asset_tests {
     use super::*;
+
+    #[test]
+    fn qwen4_dflash_pair_uses_checkpoint_metadata() {
+        let root = std::env::temp_dir().join(format!("minimlx-qwen4-dflash-{}", std::process::id()));
+        let target = root.join("target");
+        let draft = root.join("draft");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&draft).unwrap();
+        fs::write(target.join("config.json"), r#"{"model_type":"qwen4_moe","text_config":{"hidden_size":2048,"vocab_size":248320}}"#).unwrap();
+        fs::write(draft.join("config.json"), r#"{"model_type":"qwen3","architectures":["DFlash2DraftModel"],"hidden_size":2048,"vocab_size":248320}"#).unwrap();
+        assert!(qwen_dflash_pair_compatible(target.to_str().unwrap(), draft.to_str().unwrap()));
+        assert!(!qwen_mtp_pair_compatible(target.to_str().unwrap(), draft.to_str().unwrap()));
+        fs::write(draft.join("config.json"), r#"{"model_type":"qwen3","architectures":["DFlash2DraftModel"],"hidden_size":5120,"vocab_size":248320}"#).unwrap();
+        assert!(!qwen_dflash_pair_compatible(target.to_str().unwrap(), draft.to_str().unwrap()));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn system_language_defaults_to_supported_ui_language() {

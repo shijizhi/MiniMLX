@@ -7,6 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from . import sparse_attention
+from .. import qwen4_pointwise
 from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
@@ -80,6 +81,8 @@ class RMSNormGated(nn.Module):
     def __call__(self, x: mx.array, gate: mx.array) -> mx.array:
         act = mx.sigmoid if self.activation == "sigmoid" else nn.silu
         out = mx.fast.rms_norm(x, self.weight, eps=self.eps)
+        if qwen4_pointwise.ENABLED:
+            return qwen4_pointwise.gate_output(out, gate, self.activation == "sigmoid")
         return (out * act(gate.astype(mx.float32))).astype(x.dtype)
 
 
@@ -120,6 +123,7 @@ class GatedDeltaNet(nn.Module):
         x: mx.array,
         mask: mx.array | None = None,
         cache: Any | None = None,
+        verification=None,
     ) -> mx.array:
         B, S, _ = x.shape
         mixed_qkv = self.in_proj_qkv(x)
@@ -148,6 +152,8 @@ class GatedDeltaNet(nn.Module):
         q, k = normalize_qk(q, k, inv_scale=self.dk**-0.5, eps=1e-6)
 
         state = cache[1] if cache is not None else None
+        if verification is not None:
+            verification.record_gdn(cache, self, q, k, v, a, b, state, mask, conv_input)
         out, state = gated_delta_update(
             q,
             k,
@@ -503,8 +509,12 @@ class SparseMoeBlock(nn.Module):
         idx = mx.stop_gradient(idx)
         # The softmax of the top-k logits: the reference's renormalized top-k.
         w = mx.softmax(mx.take_along_axis(logits, idx, axis=-1), axis=-1)
-        out = (self.switch_mlp(x, idx) * w[..., None]).sum(axis=-2).astype(x.dtype)
-        return out + mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
+        experts = self.switch_mlp(x, idx)
+        shared_gate, shared = self.shared_expert_gate(x), self.shared_expert(x)
+        if qwen4_pointwise.ENABLED:
+            return qwen4_pointwise.combine_experts(experts, w, shared_gate, shared)
+        out = (experts * w[..., None]).sum(axis=-2).astype(x.dtype)
+        return out + mx.sigmoid(shared_gate) * shared
 
 
 def _is_prime(v: int) -> bool:
@@ -648,10 +658,17 @@ class PLELayer(nn.Module):
         cache: Any | None = None,
         *,
         mask: mx.array | None = None,
+        verification=None,
     ) -> mx.array:
         if mask is not None:
             # Padding reads as EOS, like the start of a prompt.
             ids = mx.where(mask, ids, self.ple_embedding.eos_token_id)
+        history = None
+        if verification is not None:
+            n, eos = self.ple_embedding.ngram_size, self.ple_embedding.eos_token_id
+            prev = cache[3] ^ eos if cache[3] is not None else mx.full(
+                (ids.shape[0], n - 1), eos, ids.dtype)
+            history = mx.concatenate([prev, ids], axis=1)
         emb = self.ple_embedding(ids, cache)
 
         key = self.norm_key(self.key_proj(emb))
@@ -667,9 +684,9 @@ class PLELayer(nn.Module):
         if mask is not None:
             gated = mx.where(mask[..., None], gated, 0)
 
-        return gated + self._short_conv(self.norm_conv(gated), cache)
+        return gated + self._short_conv(self.norm_conv(gated), cache, verification, history)
 
-    def _short_conv(self, x: mx.array, cache: Any | None) -> mx.array:
+    def _short_conv(self, x: mx.array, cache: Any | None, verification=None, history=None) -> mx.array:
         n = self.short_conv_state_len
         state = (
             cache[2]
@@ -677,6 +694,10 @@ class PLELayer(nn.Module):
             else mx.zeros((x.shape[0], n, x.shape[-1]), dtype=x.dtype)
         )
         full = mx.concatenate([state, x], axis=1)
+        if verification is not None:
+            verification.record_ple(cache, history, full, n,
+                                    self.ple_embedding.ngram_size,
+                                    self.ple_embedding.eos_token_id)
         if cache is not None:
             cache[2] = _keep_last(full, n=n, lengths=cache.lengths)
         return nn.silu(self.conv1d(full))
@@ -700,9 +721,12 @@ class GatedResidual(nn.Module):
         normed = self.hc_norm(hyper)
         down = self.input_mix_weight_down(normed)
         w = nn.silu(down[..., : self.lowrank] / self.hc)
-        w = mx.sigmoid(self.input_mix_weight_up(w))
-        w = w.reshape(*w.shape[:-1], self.hc, self.d)
-        mixed = (w * normed.reshape(*normed.shape[:-1], self.hc, self.d)).mean(axis=-2)
+        up = self.input_mix_weight_up(w)
+        if qwen4_pointwise.ENABLED:
+            mixed = qwen4_pointwise.mix(normed, up, self.hc)
+        else:
+            w = mx.sigmoid(up).reshape(*up.shape[:-1], self.hc, self.d)
+            mixed = (w * normed.reshape(*normed.shape[:-1], self.hc, self.d)).mean(axis=-2)
         if not self.use_combine:
             return mixed
         inject = 2 * mx.sigmoid(down[..., self.lowrank :] / self.hc)
@@ -711,6 +735,8 @@ class GatedResidual(nn.Module):
 
 def _inject(hyper: mx.array, x: mx.array, inject: mx.array) -> mx.array:
     """Add `x` to every hyper-connection stream, scaled per stream."""
+    if qwen4_pointwise.ENABLED:
+        return qwen4_pointwise.inject(hyper, x, inject)
     return hyper + (x[..., None, :] * inject[..., None]).reshape(*x.shape[:-1], -1)
 
 
@@ -740,13 +766,17 @@ class DecoderLayer(nn.Module):
         conv_mask: mx.array | None,
         cache: Any | None,
         ids: mx.array,
+        tap=None,
+        verification=None,
     ) -> mx.array:
         if self.ple is not None:
-            h = h + self.ple(h, ids, cache, mask=conv_mask)
+            h = h + self.ple(h, ids, cache, mask=conv_mask, verification=verification)
 
         x, inject = self.attn_hyper_connection(h)
+        if tap is not None:
+            tap(x)
         if self.layer_type == "linear_attention":
-            x = self.linear_attn(x, conv_mask, cache)
+            x = self.linear_attn(x, conv_mask, cache, verification=verification)
         else:
             x = self.self_attn(x, mask, cache)
         h = _inject(h, x, inject)

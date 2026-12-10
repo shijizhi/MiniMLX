@@ -6,6 +6,8 @@ Commit: `7b35ab57159442082a64f0a8282ea61b4940cd17`.
 
 Files copied from `mlx_lm/models/qwen4_exp/` and
 `mlx_lm/kernels/sparse_attention.py`. MIT license is included in LICENSE.
-Only package-relative imports and this module description are changed.
+MiniMLX adds package-relative imports, SSD PLE/expert loading, and optional
+attention-input taps and hybrid-cache verification records for DFlash2, plus
+pure pointwise fusions. The ordinary forward path does not capture taps.
 The explicit loader hook keeps the existing Inkling-compatible MLX-LM pin.
 This route accepts Qwen4-MoE text checkpoints, using ordinary loading.

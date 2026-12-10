@@ -16,8 +16,11 @@ from ..offload import (
 from ..types import Acceleration, ExecutionPlan, ModelDescriptor
 
 
-def load_dflash_draft_model(draft_path: str | Path) -> Any:
+def load_dflash_draft_model(draft_path: str | Path, *, qwen4: bool = False) -> Any:
     """Load a locally selected DFlash draft without resolving it from HF."""
+    if qwen4:
+        from ..dflash2_model import load_draft
+        return load_draft(draft_path)
     try:
         from dflash import model_mlx
     except (ImportError, ModuleNotFoundError) as exc:
@@ -347,16 +350,17 @@ class StandardTextAdapter:
                     self._ple_store = getattr(self.model, "_minimlx_ple_store", None)
                     import mlx.core as mx
                     mx.eval(self.model.parameters())
-                    self.descriptor = descriptor
-                    return self
-                self.model, config = load_model(
-                    Path(normal_model_dir), lazy=lazy, model_config=model_config,
-                    get_model_classes=lambda config: (Model, ModelArgs),
-                )
-                self.tokenizer = load_tokenizer(
-                    Path(normal_model_dir), tokenizer_config,
-                    eos_token_ids=config.get("eos_token_id"),
-                )
+                    # Continue through common acceleration setup after PLE-only loading.
+
+                else:
+                    self.model, config = load_model(
+                        Path(normal_model_dir), lazy=lazy, model_config=model_config,
+                        get_model_classes=lambda config: (Model, ModelArgs),
+                    )
+                    self.tokenizer = load_tokenizer(
+                        Path(normal_model_dir), tokenizer_config,
+                        eos_token_ids=config.get("eos_token_id"),
+                    )
             else:
                 self.model, self.tokenizer = load(
                     normal_model_dir, **load_options
@@ -397,7 +401,12 @@ class StandardTextAdapter:
             else None
         )
         if draft_path:
-            self._dflash_draft_model = load_dflash_draft_model(draft_path)
+            self._dflash_draft_model = load_dflash_draft_model(
+                draft_path, qwen4=descriptor.model_type.lower() == "qwen4_moe"
+            )
+            if descriptor.model_type.lower() == "qwen4_moe":
+                from ..qwen4_dflash import validate_draft
+                validate_draft(self.model, self._dflash_draft_model)
         if descriptor.model_type.lower() == "qwen4_exp":
             from ..qwen4_mtp import (
                 load_qwen4_mtp_drafter,
@@ -651,7 +660,7 @@ class StandardTextAdapter:
         if self._dflash_draft_model is not None:
             if min_p != 0.0 or repetition_penalty != 1.0 or presence_penalty != 0.0 or frequency_penalty != 0.0:
                 raise ValueError("DFlash supports temperature, top-p, and top-k sampling only")
-            from dflash.model_mlx import stream_generate as dflash_stream_generate
+            from ..qwen4_dflash import stream_generate as dflash_stream_generate
 
             block_size = min(
                 int(getattr(getattr(self._dflash_draft_model, "config", None), "block_size", 5)),
@@ -741,7 +750,7 @@ class StandardTextAdapter:
             raise RuntimeError("model is not loaded")
         from ..types import GenerationResult
         if self._dflash_draft_model is not None:
-            from dflash.model_mlx import stream_generate
+            from ..qwen4_dflash import stream_generate
 
             block_size = min(
                 int(getattr(getattr(self._dflash_draft_model, "config", None), "block_size", 5)),
@@ -850,7 +859,7 @@ class StandardTextAdapter:
             frequency_penalty=frequency_penalty,
         )
         if self._dflash_draft_model is not None:
-            from dflash.model_mlx import stream_generate as generate
+            from ..qwen4_dflash import stream_generate as generate
 
             generation_kwargs: dict[str, Any] = {
                 "block_size": min(

@@ -123,6 +123,7 @@ class Runtime:
             "qwen35-mtp-draft-component": lambda adapter, _descriptor, _plan: adapter._mtp_draft_model,
             "qwen4-mtp-draft-component": lambda adapter, _descriptor, _plan: adapter._qwen4_mtp_draft_model,
             "qwen35-dflash-draft-component": lambda adapter, _descriptor, _plan: adapter._dflash_draft_model,
+            "qwen4-moe-dflash-draft-component": lambda adapter, _descriptor, _plan: adapter._dflash_draft_model,
             "dflash-draft-component": lambda adapter, _descriptor, _plan: adapter._dflash_draft_model,
             "mlx-lm-tokenizer-component": lambda adapter, _descriptor, _plan: adapter.tokenizer,
             "mlx-lm-text-weights-component": lambda adapter, _descriptor, _plan: adapter.model,

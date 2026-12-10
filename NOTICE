@@ -152,5 +152,14 @@ Qwen4-MoE text implementation
 
 python/minimlx_runtime/qwen4_moe/ contains official Apple MLX-LM source
 from commit 7b35ab57159442082a64f0a8282ea61b4940cd17 (PR #2140),
-with package-relative imports. Copyright © 2026 Apple Inc.
+with MiniMLX loading, cache-verification and pointwise-fusion adaptations.
+Copyright © 2026 Apple Inc.
 The MIT license is included in that directory as LICENSE.
+
+DFlash2 draft network and sampling
+
+python/minimlx_runtime/dflash2_model.py adapts the draft network and sampling
+helpers from dflash 0.1.0 model_mlx.py:
+https://github.com/z-lab/dflash
+Copyright (c) 2026 Z Lab. Licensed under MIT; the notice and permission terms
+are included in python/minimlx_runtime/dflash2_LICENSE.

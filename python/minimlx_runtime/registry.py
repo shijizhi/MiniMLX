@@ -955,6 +955,13 @@ def builtin_provider_registry() -> ProviderRegistry:
                 priority=100,
             ),
             AdapterRegistration(
+                name="qwen4-moe-dflash-draft-component",
+                roles=frozenset({AdapterRole.COMPONENT}),
+                component_kind=ComponentKind.DRAFT_WEIGHTS,
+                families=("qwen4_moe",),
+                priority=110,
+            ),
+            AdapterRegistration(
                 name="dflash-draft-component",
                 roles=frozenset({AdapterRole.COMPONENT}),
                 component_kind=ComponentKind.DRAFT_WEIGHTS,
@@ -1186,6 +1193,33 @@ def builtin_provider_registry() -> ProviderRegistry:
                 required_dependencies=frozenset({"mlx-lm"}),
                 supports_streaming=True,
                 priority=85,
+            ),
+            AdapterRegistration(
+                name="qwen4-moe-dflash-acceleration",
+                roles=frozenset({AdapterRole.OPTIMIZATION}),
+                tasks=frozenset({ModelTask.GENERATION}),
+                families=("qwen4_moe",),
+                compatible_family_adapters=("mlx-lm-standard",),
+                supports_streaming=True,
+                accelerations=frozenset({Acceleration.DFLASH}),
+                acceleration_dependencies=((Acceleration.DFLASH, frozenset({"dflash"})),),
+                acceleration_artifact_requirements=(
+                    (
+                        Acceleration.DFLASH,
+                        AccelerationArtifactRequirement(
+                            model_types=frozenset({"dflash", "dflash2"}),
+                            architecture_tokens=("dflashdraftmodel", "dflash2draftmodel"),
+                            component_kinds=frozenset(
+                                {ComponentKind.DRAFT_WEIGHTS, ComponentKind.WEIGHTS_SHARD}
+                            ),
+                            matching_metadata_keys=("hidden_size", "vocab_size"),
+                        ),
+                    ),
+                ),
+                acceleration_component_adapters=(
+                    (Acceleration.DFLASH, ComponentKind.DRAFT_WEIGHTS, "qwen4-moe-dflash-draft-component"),
+                ),
+                priority=110,
             ),
             AdapterRegistration(
                 name="qwen38-dflash-acceleration",

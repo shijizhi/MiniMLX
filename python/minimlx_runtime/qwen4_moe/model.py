@@ -37,6 +37,8 @@ class Qwen4ExpModel(nn.Module):
         ids: mx.array,
         cache: list[Any] | None = None,
         input_embeddings: mx.array | None = None,
+        capture: dict | None = None,
+        verification=None,
     ) -> mx.array:
         h = self.embed_tokens(ids) if input_embeddings is None else input_embeddings
         if cache is None:
@@ -51,8 +53,11 @@ class Qwen4ExpModel(nn.Module):
         conv_mask = create_ssm_mask(h, cache=cache[self.first_linear])
 
         h = mx.tile(h, (1, 1, self.hc))
-        for layer, c in zip(self.layers, cache, strict=True):
-            h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids)
+        for index, (layer, c) in enumerate(zip(self.layers, cache, strict=True)):
+            tap = None
+            if capture is not None and index in capture:
+                tap = lambda x, i=index: capture.__setitem__(i, x)
+            h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids, tap=tap, verification=verification)
         return self.hyper_connection_mixer(h)
 
 
@@ -77,6 +82,17 @@ class Model(nn.Module):
         if self.args.text.tie_word_embeddings:
             return self.model.embed_tokens.as_linear(out)
         return self.lm_head(out)
+
+    def dflash_forward(self, tokens, cache, layer_ids, verification=None, last_logits_only=False):
+        if (not layer_ids or len(set(layer_ids)) != len(layer_ids)
+                or any(i < 0 or i >= len(self.layers) for i in layer_ids)):
+            raise ValueError("Invalid Qwen4 DFlash target layers")
+        capture = dict.fromkeys(layer_ids)
+        hidden = self.model(tokens, cache, capture=capture, verification=verification)
+        logit_hidden = hidden[:, -1:] if last_logits_only else hidden
+        logits = (self.model.embed_tokens.as_linear(logit_hidden)
+                  if self.args.text.tie_word_embeddings else self.lm_head(logit_hidden))
+        return logits, mx.concatenate([capture[i] for i in layer_ids], axis=-1)
 
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         return checkpoint.sanitize(self, weights)
