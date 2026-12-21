@@ -135,13 +135,17 @@ class StandardTextAdapter:
             model_type in {"qwen4_exp", "qwen4_moe"}
             and architecture.endswith("forconditionalgeneration")
         )
+        muse_glimmer_text = (
+            model_type == "muse_glimmer"
+            and architecture == "museglimmerforconditionalgeneration"
+        )
         if model_type == "qwen4_moe" and descriptor.metadata.get("has_vision"):
             # This initial route supports the official text-only conversion.
             # A multimodal checkpoint needs its own vision adapter.
             return False
         if model_type == "qwen4_moe" and qwen4_text:
             return True
-        if not causal_lm and not qwen35_text and not inkling_conditional and not qwen4_text:
+        if not any((causal_lm, qwen35_text, inkling_conditional, qwen4_text, muse_glimmer_text)):
             return False
 
         # mlx-lm applies a small set of documented model_type aliases before

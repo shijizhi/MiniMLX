@@ -467,8 +467,24 @@ def load_draft(draft_id: str) -> DFlashDraftModel:
     if model_class is DFlash2DraftModel:
         for name in ("predecessor_codebook", "successor_codebook"):
             key = f"candidate_selector.{name}"
-            weights[f"{key}.weight"] = weights.pop(key)
+            if key in weights:
+                weights[f"{key}.weight"] = weights.pop(key)
     model = model_class(config)
+    if quantization := cfg.get("quantization"):
+        from mlx_lm.utils import infer_quant_config
+
+        def quantize_layer(path, module):
+            override = quantization.get(path)
+            if override is not None:
+                return override
+            if f"{path}.scales" in weights and hasattr(module, "to_quantized"):
+                return infer_quant_config(path, module, weights)
+            return False
+
+        nn.quantize(
+            model, group_size=quantization["group_size"], bits=quantization["bits"],
+            mode=quantization.get("mode", "affine"), class_predicate=quantize_layer,
+        )
     model.eval()
     model.load_weights(list(weights.items()))
     mx.eval(model.parameters())

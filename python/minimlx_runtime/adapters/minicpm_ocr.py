@@ -6,7 +6,6 @@ import json
 import threading
 from pathlib import Path
 
-from ..minicpm_ocr_model import model_classes
 from ..minicpm_ocr_processor import MiniCPMOCRProcessor
 from ..types import ExecutionPlan, ModelDescriptor
 from .mlx_lm_vision import MLXLMVisionAdapter
@@ -83,6 +82,7 @@ class MiniCPMOCRAdapter(MLXLMVisionAdapter):
 
         try:
             from mlx_lm.utils import load_model, load_tokenizer
+            from ..minicpm_ocr_model import model_classes
         except ImportError as exc:
             raise RuntimeError("MiniCPM-OCR requires the installed mlx-lm package") from exc
 

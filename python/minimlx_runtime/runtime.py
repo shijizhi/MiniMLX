@@ -58,6 +58,7 @@ class Runtime:
             Qwen4VLAdapter,
         )
         from .adapters.mlx_lm_vision import MLXLMVisionAdapter
+        from .adapters.muse_glimmer import MuseGlimmerAdapter
         from .adapters.qwen25_vl import Qwen25VLAdapter
         from .adapters.mlx_lm_standard import StandardTextAdapter
 
@@ -65,6 +66,7 @@ class Runtime:
         gemma4_unified = Gemma4UnifiedAdapter()
         minicpm_ocr = MiniCPMOCRAdapter()
         mlx_lm_vision = MLXLMVisionAdapter()
+        muse_glimmer = MuseGlimmerAdapter()
         qwen25_vl = Qwen25VLAdapter()
         qwen4_vision = Qwen4VLAdapter()
         standard_text = StandardTextAdapter()
@@ -75,6 +77,7 @@ class Runtime:
             minicpm_ocr,
             deepseek41_vision,
             mlx_lm_vision,
+            muse_glimmer,
             qwen25_vl,
             qwen4_vision,
             standard_text,
@@ -84,6 +87,7 @@ class Runtime:
         self.backend_adapters = {
             "qwen35-runtime": qwen35,
             "mlx-lm-vision-runtime": mlx_lm_vision,
+            "muse-glimmer-mlx-lm-runtime": muse_glimmer,
             "deepseek41-mlx-lm-runtime": deepseek41_vision,
             "gemma4-mlx-lm-vision-runtime": gemma4_unified,
             "minicpm-ocr-mlx-lm-runtime": minicpm_ocr,
@@ -98,6 +102,7 @@ class Runtime:
             qwen35.name: qwen35.name,
             "qwen35-minimlx-vision": qwen35.name,
             mlx_lm_vision.name: mlx_lm_vision.name,
+            muse_glimmer.name: muse_glimmer.name,
             deepseek41_vision.name: deepseek41_vision.name,
             gemma4_unified.name: gemma4_unified.name,
             minicpm_ocr.name: minicpm_ocr.name,
@@ -124,10 +129,12 @@ class Runtime:
             "qwen4-mtp-draft-component": lambda adapter, _descriptor, _plan: adapter._qwen4_mtp_draft_model,
             "qwen35-dflash-draft-component": lambda adapter, _descriptor, _plan: adapter._dflash_draft_model,
             "qwen4-moe-dflash-draft-component": lambda adapter, _descriptor, _plan: adapter._dflash_draft_model,
+            "muse-glimmer-dflash-draft-component": lambda adapter, _descriptor, _plan: adapter._dflash_draft_model,
             "dflash-draft-component": lambda adapter, _descriptor, _plan: adapter._dflash_draft_model,
             "mlx-lm-tokenizer-component": lambda adapter, _descriptor, _plan: adapter.tokenizer,
             "mlx-lm-text-weights-component": lambda adapter, _descriptor, _plan: adapter.model,
             "mlx-lm-vision-encoder-component": lambda adapter, _descriptor, _plan: adapter.model,
+            "muse-glimmer-vision-encoder-component": lambda adapter, _descriptor, _plan: adapter.model,
             "deepseek41-mlx-lm-vision-encoder-component": lambda adapter, _descriptor, _plan: adapter.model,
             "gemma4-tokenizer-component": lambda adapter, _descriptor, _plan: adapter.tokenizer,
             "gemma4-text-weights-component": lambda adapter, _descriptor, _plan: adapter.model,
@@ -146,6 +153,7 @@ class Runtime:
             "mlx-lm-standard": self._execute_generation,
             "mlx-lm-generic-causal-text": self._execute_generation,
             "mlx-lm-vision": self._execute_generation,
+            "muse-glimmer-mlx-lm": self._execute_generation,
             "deepseek41-mlx-lm-vision": self._execute_generation,
             "gemma4-mlx-lm-vision": self._execute_generation,
             "minicpm-ocr-mlx-lm": self._execute_generation,

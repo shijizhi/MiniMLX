@@ -718,7 +718,7 @@ fn qwen_mtp_pair_compatible(target_path: &str, draft_path: &str) -> bool {
     })
 }
 
-fn qwen_dflash_pair_compatible(target_path: &str, draft_path: &str) -> bool {
+fn dflash_pair_compatible(target_path: &str, draft_path: &str) -> bool {
     let read_config = |path: &str| -> Option<Value> {
         fs::read_to_string(Path::new(path).join("config.json"))
             .ok()
@@ -748,6 +748,17 @@ fn qwen_dflash_pair_compatible(target_path: &str, draft_path: &str) -> bool {
             .unwrap_or_default()
     )
     .to_ascii_lowercase();
+    let target_text = target.get("text_config").unwrap_or(&target);
+    if target_type == "muse_glimmer" {
+        return draft_facts.contains("dflash2draftmodel")
+            && target.get("vision_config").is_some()
+            && ["hidden_size", "vocab_size", "max_position_embeddings"]
+                .iter()
+                .all(|key| target_text.get(key).is_some_and(|value| draft.get(key) == Some(value)))
+            && target_text.get("num_hidden_layers").is_some_and(|value| {
+                draft.get("num_target_layers") == Some(value)
+            });
+    }
     if !["qwen3_5", "qwen3_6", "qwen3_8", "qwen4_moe"]
         .iter()
         .any(|family| target_type.starts_with(family))
@@ -755,7 +766,6 @@ fn qwen_dflash_pair_compatible(target_path: &str, draft_path: &str) -> bool {
     {
         return false;
     }
-    let target_text = target.get("text_config").unwrap_or(&target);
     ["hidden_size", "vocab_size"]
         .iter()
         .all(|key| match (target_text.get(key), draft.get(key)) {
@@ -4676,7 +4686,7 @@ impl MiniMlxApp {
         }));
         options.extend(self.models.iter().filter_map(|candidate| {
             (candidate.path != target_path
-                && qwen_dflash_pair_compatible(target_path, &candidate.path))
+                && dflash_pair_compatible(target_path, &candidate.path))
             .then(|| MtpDraftOption {
                 title: format!("DFlash · {}", candidate.name),
                 path: format!("dflash::{}", candidate.path),
@@ -4909,7 +4919,7 @@ impl MiniMlxApp {
                     if dflash_draft_model.as_ref().is_some_and(|draft| {
                         !this.models.iter().any(|candidate| {
                             candidate.path == *draft
-                                && qwen_dflash_pair_compatible(&path, &candidate.path)
+                                && dflash_pair_compatible(&path, &candidate.path)
                         })
                     }) {
                         return Err(
@@ -10286,10 +10296,10 @@ mod asset_tests {
         fs::create_dir_all(&draft).unwrap();
         fs::write(target.join("config.json"), r#"{"model_type":"qwen4_moe","text_config":{"hidden_size":2048,"vocab_size":248320}}"#).unwrap();
         fs::write(draft.join("config.json"), r#"{"model_type":"qwen3","architectures":["DFlash2DraftModel"],"hidden_size":2048,"vocab_size":248320}"#).unwrap();
-        assert!(qwen_dflash_pair_compatible(target.to_str().unwrap(), draft.to_str().unwrap()));
+        assert!(dflash_pair_compatible(target.to_str().unwrap(), draft.to_str().unwrap()));
         assert!(!qwen_mtp_pair_compatible(target.to_str().unwrap(), draft.to_str().unwrap()));
         fs::write(draft.join("config.json"), r#"{"model_type":"qwen3","architectures":["DFlash2DraftModel"],"hidden_size":5120,"vocab_size":248320}"#).unwrap();
-        assert!(!qwen_dflash_pair_compatible(target.to_str().unwrap(), draft.to_str().unwrap()));
+        assert!(!dflash_pair_compatible(target.to_str().unwrap(), draft.to_str().unwrap()));
         fs::remove_dir_all(root).unwrap();
     }
 

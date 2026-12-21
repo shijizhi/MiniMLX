@@ -16,6 +16,10 @@ _LOCK = RLock()
 
 
 def stream_generate(model, draft, tokenizer, prompt, **options):
+    if getattr(model, 'model_type', None) == 'muse_glimmer':
+        with _LOCK:
+            yield from _generate(model, draft, tokenizer, prompt, muse_glimmer=True, **options)
+        return
     if getattr(model, 'model_type', None) != 'qwen4_moe':
         from dflash import model_mlx as backend
         yield from backend.stream_generate(model, draft, tokenizer, prompt, **options)
@@ -43,7 +47,8 @@ def validate_draft(model, draft):
 
 
 def _generate(model, draft, tokenizer, prompt, block_size=None, max_tokens=256,
-              temperature=0.0, top_p=1.0, top_k=0, prefill_step_size=2048):
+              temperature=0.0, top_p=1.0, top_k=0, prefill_step_size=2048,
+              muse_glimmer=False):
     import mlx.core as mx
     from . import dflash2_model as backend
     from mlx_lm.tokenizer_utils import TokenizerWrapper
@@ -54,10 +59,16 @@ def _generate(model, draft, tokenizer, prompt, block_size=None, max_tokens=256,
         return
     if prefill_step_size <= 0:
         raise ValueError('prefill_step_size must be positive')
-    validate_draft(model, draft)
-    # Checkpoint IDs name layer outputs; the trained feature is the next
-    # layer's post-HC attention input (the same +1 convention as SGLang/vLLM).
-    layer_ids = tuple(i + 1 for i in draft.config.target_layer_ids)
+    if muse_glimmer:
+        from .muse_glimmer.dflash import bind_draft, verify_block
+
+        bind_draft(model, draft)
+        layer_ids = draft.config.target_layer_ids
+    else:
+        validate_draft(model, draft)
+        # Qwen4 consumes the next layer's post-HC attention input.
+        layer_ids = tuple(i + 1 for i in draft.config.target_layer_ids)
+        draft.bind(model)
     if not isinstance(tokenizer, TokenizerWrapper):
         tokenizer = TokenizerWrapper(tokenizer)
     if isinstance(prompt, str):
@@ -68,11 +79,10 @@ def _generate(model, draft, tokenizer, prompt, block_size=None, max_tokens=256,
     width = int(block_size or draft.config.block_size)
     if not 2 <= width <= draft.config.block_size:
         raise ValueError('DFlash block size must be within the checkpoint width')
-    trace_path = os.environ.get('MINIMLX_QWEN4_DFLASH_TRACE')
+    trace_path = None if muse_glimmer else os.environ.get('MINIMLX_QWEN4_DFLASH_TRACE')
     synchronous = os.environ.get('MINIMLX_QWEN4_DFLASH_SYNCHRONOUS', '0') == '1'
     sampler = backend.make_sampler(temperature, top_p, top_k)
     target_cache, draft_cache = model.make_cache(), draft.make_cache()
-    draft.bind(model)
     detok = tokenizer.detokenizer
     detok.reset()
     hidden = None
@@ -122,9 +132,14 @@ def _generate(model, draft, tokenizer, prompt, block_size=None, max_tokens=256,
             trim = draft_cache[0].offset - (prompt.size + len(tokens) - 1)
             if trim > 0:
                 backend._trim_recent_cache(draft_cache, trim)
-            verification = VerificationState(target_cache, bs)
             verify = mx.concatenate([block[:, :1], proposals], axis=1)
-            logits, next_hidden = model.dflash_forward(verify, target_cache, layer_ids, verification=verification)
+            if muse_glimmer:
+
+                logits, next_hidden, commit = verify_block(model, verify, target_cache, layer_ids)
+            else:
+                verification = VerificationState(target_cache, bs)
+                logits, next_hidden = model.dflash_forward(verify, target_cache, layer_ids, verification=verification)
+                commit = verification.commit
             if temperature > 0:
                 target_probs = backend._sampling_probs(logits, temperature, top_p, top_k)
                 accepted, bonus = backend._rejection_sample(proposals, target_probs, probabilities, indices)
@@ -134,7 +149,7 @@ def _generate(model, draft, tokenizer, prompt, block_size=None, max_tokens=256,
                 accepted = next((i for i, t in enumerate(drafts) if t != target_tokens[i]), len(drafts))
                 bonus = target_tokens[accepted]
             verify_done = time.perf_counter()
-            verification.commit(accepted + 1)
+            commit(accepted + 1)
             hidden = next_hidden[:, :accepted + 1]
             submit(hidden, [c.state for c in target_cache])
             if trace_path:

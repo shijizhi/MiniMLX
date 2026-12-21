@@ -163,3 +163,7 @@ helpers from dflash 0.1.0 model_mlx.py:
 https://github.com/z-lab/dflash
 Copyright (c) 2026 Z Lab. Licensed under MIT; the notice and permission terms
 are included in python/minimlx_runtime/dflash2_LICENSE.
+
+Muse Glimmer vision and preprocessing incorporate portions of MLX-VLM
+(https://github.com/Neywa-Labs/mlx-vlm/pull/3022).
+The MIT license is included in licenses/MLX-VLM-MIT.txt.

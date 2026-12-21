@@ -955,6 +955,13 @@ def builtin_provider_registry() -> ProviderRegistry:
                 priority=100,
             ),
             AdapterRegistration(
+                name="muse-glimmer-dflash-draft-component",
+                roles=frozenset({AdapterRole.COMPONENT}),
+                component_kind=ComponentKind.DRAFT_WEIGHTS,
+                families=("muse_glimmer",),
+                priority=125,
+            ),
+            AdapterRegistration(
                 name="qwen4-moe-dflash-draft-component",
                 roles=frozenset({AdapterRole.COMPONENT}),
                 component_kind=ComponentKind.DRAFT_WEIGHTS,
@@ -1020,6 +1027,14 @@ def builtin_provider_registry() -> ProviderRegistry:
                 component_kind=ComponentKind.TEXT_WEIGHTS,
                 families=mlx_lm_text_families + ("qwen3.5",),
                 priority=100,
+            ),
+            AdapterRegistration(
+                name="muse-glimmer-vision-encoder-component",
+                roles=frozenset({AdapterRole.COMPONENT}),
+                component_kind=ComponentKind.VISION_ENCODER,
+                families=("muse_glimmer",),
+                required_dependencies=frozenset({"mlx-lm"}),
+                priority=125,
             ),
             AdapterRegistration(
                 name="mlx-lm-vision-encoder-component",
@@ -1093,6 +1108,22 @@ def builtin_provider_registry() -> ProviderRegistry:
                 required_dependencies=frozenset({"mlx-lm"}),
                 supports_streaming=True,
                 priority=165,
+            ),
+            AdapterRegistration(
+                name="muse-glimmer-mlx-lm",
+                roles=frozenset({AdapterRole.TASK, AdapterRole.FAMILY, AdapterRole.BACKEND}),
+                tasks=frozenset({ModelTask.GENERATION}),
+                input_modalities=frozenset({Modality.TEXT, Modality.IMAGE, Modality.VIDEO}),
+                output_modalities=frozenset({Modality.TEXT}),
+                families=("muse_glimmer",),
+                architecture_suffixes=("MuseGlimmerForConditionalGeneration",),
+                backend="muse-glimmer-mlx-lm-runtime",
+                required_components=frozenset(
+                    {ComponentKind.TOKENIZER, ComponentKind.TEXT_WEIGHTS, ComponentKind.VISION_ENCODER}
+                ),
+                required_dependencies=frozenset({"mlx-lm"}),
+                supports_streaming=True,
+                priority=125,
             ),
             AdapterRegistration(
                 name="mlx-lm-vision",
@@ -1184,7 +1215,9 @@ def builtin_provider_registry() -> ProviderRegistry:
                 input_modalities=frozenset({Modality.TEXT}),
                 output_modalities=frozenset({Modality.TEXT}),
                 families=generic_mlx_lm_text_families,
-                architecture_suffixes=("ForCausalLM",),
+                # The installed Glimmer module runs the text backbone of the
+                # original multimodal checkpoint under its HF architecture.
+                architecture_suffixes=("ForCausalLM", "MuseGlimmerForConditionalGeneration"),
                 excluded_model_versions=("deepseek-v4.1",),
                 backend="mlx-lm-standard-runtime",
                 required_components=frozenset(
@@ -1193,6 +1226,32 @@ def builtin_provider_registry() -> ProviderRegistry:
                 required_dependencies=frozenset({"mlx-lm"}),
                 supports_streaming=True,
                 priority=85,
+            ),
+            AdapterRegistration(
+                name="muse-glimmer-dflash-acceleration",
+                roles=frozenset({AdapterRole.OPTIMIZATION}),
+                tasks=frozenset({ModelTask.GENERATION}),
+                input_modalities=frozenset({Modality.TEXT}),
+                families=("muse_glimmer",),
+                compatible_family_adapters=("muse-glimmer-mlx-lm",),
+                supports_streaming=True,
+                accelerations=frozenset({Acceleration.DFLASH}),
+                acceleration_artifact_requirements=(
+                    (
+                        Acceleration.DFLASH,
+                        AccelerationArtifactRequirement(
+                            architecture_tokens=("dflash2draftmodel",),
+                            component_kinds=frozenset(
+                                {ComponentKind.DRAFT_WEIGHTS, ComponentKind.WEIGHTS_SHARD}
+                            ),
+                            matching_metadata_keys=("hidden_size", "vocab_size", "max_position_embeddings"),
+                        ),
+                    ),
+                ),
+                acceleration_component_adapters=(
+                    (Acceleration.DFLASH, ComponentKind.DRAFT_WEIGHTS, "muse-glimmer-dflash-draft-component"),
+                ),
+                priority=125,
             ),
             AdapterRegistration(
                 name="qwen4-moe-dflash-acceleration",
@@ -1533,7 +1592,13 @@ def describe_model(model_dir: str | Path) -> ModelDescriptor:
     )
     if has_vision:
         capabilities.add("vision_language")
-    has_video = (path / "video_preprocessor_config.json").is_file()
+    vision_config = config.get("vision_config")
+    has_video = (path / "video_preprocessor_config.json").is_file() or (
+        model_type == "muse_glimmer"
+        and config.get("video_token_id") is not None
+        and isinstance(vision_config, dict)
+        and "video_compression_ratio" in vision_config
+    )
     if has_video:
         capabilities.add("video_language")
     input_modalities = {Modality.TEXT}
